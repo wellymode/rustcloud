@@ -22,8 +22,11 @@ use egui::{
 use raw_window_handle::HasWindowHandle as _;
 use winit::window::{ResizeDirection, Window};
 
+use crate::api::browser_cookies::{
+    import_chromium_cookie, import_firefox_cookie, BrowserImportOutcome,
+};
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
-use crate::api::oauth_login::{import_firefox_oauth_token, run_browser_oauth_flow, OAuthLoginMode};
+use crate::api::oauth_login::{run_browser_oauth_flow, OAuthLoginMode};
 use crate::api::SoundCloudClient;
 use crate::artwork::ArtworkCache;
 use crate::audio::{
@@ -607,13 +610,39 @@ impl RustCloudApp {
         self.oauth_pending_url = None;
     }
 
-    pub fn import_firefox_cookie(&mut self) {
-        match import_firefox_oauth_token() {
-            Some(tok) => {
-                self.apply_direct_token(tok);
-                self.push_info("Imported Firefox/Zen session cookie — verifying...");
+    pub fn import_chromium_cookie(&mut self) {
+        match import_chromium_cookie() {
+            BrowserImportOutcome::Found { token, browser } => {
+                self.apply_direct_token(token);
+                self.push_info(format!("Imported {browser} session cookie — verifying..."));
             }
-            None => {
+            BrowserImportOutcome::Locked { browsers } => {
+                let names = format_browser_list(&browsers);
+                self.push_error(format!(
+                    "Close {names} briefly and click again (browser locks Cookies DB while open)"
+                ));
+            }
+            BrowserImportOutcome::AppBoundEncrypted { browsers } => {
+                let names = format_browser_list(&browsers);
+                self.push_error(format!(
+                    "{names} uses App-Bound encryption (v20) — paste oauth_token in Account settings"
+                ));
+            }
+            BrowserImportOutcome::NotFound => {
+                self.push_error(
+                    "No SoundCloud oauth_token found in Chrome, Edge, Helium, or other Chromium browsers",
+                );
+            }
+        }
+    }
+
+    pub fn import_firefox_cookie(&mut self) {
+        match import_firefox_cookie() {
+            BrowserImportOutcome::Found { token, browser } => {
+                self.apply_direct_token(token);
+                self.push_info(format!("Imported {browser} session cookie — verifying..."));
+            }
+            _ => {
                 self.push_error("No active SoundCloud oauth_token found in Firefox/Zen profiles");
             }
         }
@@ -3788,5 +3817,14 @@ impl NativeApp for RustCloudApp {
     fn on_exit(&mut self) {
         self.save_config();
         self.audio.stop();
+    }
+}
+
+fn format_browser_list(browsers: &[String]) -> String {
+    match browsers.len() {
+        0 => "your browser".to_string(),
+        1 => browsers[0].clone(),
+        2 => format!("{} or {}", browsers[0], browsers[1]),
+        _ => format!("{}, {}, or {}", browsers[0], browsers[1], browsers[2]),
     }
 }

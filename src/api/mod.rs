@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod browser_cookies;
 pub mod catalog;
 pub mod feed;
 pub mod hls_crypto;

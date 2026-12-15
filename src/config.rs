@@ -329,4 +329,19 @@ mod tests {
         assert_eq!(loaded.eq_gains[1], -crate::audio::eq::MAX_DB);
         assert!((loaded.eq_gains[2] - 3.5).abs() < 1e-4);
     }
+
+    #[test]
+    fn extract_smart_token_parses_netscape_cookies_txt_and_cookie_editor_json() {
+        let netscape = "# Netscape HTTP Cookie File\n.soundcloud.com\tTRUE\t/\tTRUE\t1893456000\toauth_token\t2-298612-102030-NetscapeCookie77\n";
+        assert_eq!(
+            extract_smart_token(netscape).as_deref(),
+            Some("2-298612-102030-NetscapeCookie77")
+        );
+
+        let json_export = r#"[{"domain":".soundcloud.com","name":"oauth_token","value":"2-298612-102030-JsonExport88"}]"#;
+        assert_eq!(
+            extract_smart_token(json_export).as_deref(),
+            Some("2-298612-102030-JsonExport88")
+        );
+    }
 }

@@ -323,17 +323,28 @@ pub fn show_recommendations(
                     .color(TEXT_MUTED),
             );
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                let row_w = 340.0_f32.min(ui.available_width());
-                let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                ui.add_space(pad);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if ui_button(ui, "Import Firefox/Zen cookie", true, false, 34.0, pal).clicked() {
-                    app.import_firefox_cookie();
-                }
-                if ui_button(ui, "Account settings", false, false, 34.0, pal).clicked() {
-                    app.nav_tab = crate::models::NavTab::Settings;
-                }
+            let row_w = 468.0_f32.min(ui.available_width());
+            ui.allocate_ui(vec2(row_w, 36.0), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if ui_button(ui, "Import Chrome/Edge", true, false, 34.0, pal)
+                        .on_hover_text(
+                            "Scans Chrome, Edge, Helium, Brave, Vivaldi, Opera, Arc, and other Chromium browsers",
+                        )
+                        .clicked()
+                    {
+                        app.import_chromium_cookie();
+                    }
+                    if ui_button(ui, "Import Firefox/Zen", false, false, 34.0, pal)
+                        .on_hover_text("Scans Firefox, Zen, LibreWolf, Floorp, and Waterfox profiles")
+                        .clicked()
+                    {
+                        app.import_firefox_cookie();
+                    }
+                    if ui_button(ui, "Account settings", false, false, 34.0, pal).clicked() {
+                        app.nav_tab = crate::models::NavTab::Settings;
+                    }
+                });
             });
         });
         return;
@@ -2585,6 +2596,81 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     }
                                 },
                             );
+
+                            if !app.has_direct_token() {
+                                card_divider(ui, pal);
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(16, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(
+                                                "Add direct browser cookie to unlock SoundCloud \"More of what you like\" and listening history",
+                                            )
+                                            .font(regular(11.0))
+                                            .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                            if ui_button(
+                                                ui,
+                                                "Import Chrome/Edge",
+                                                true,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .on_hover_text(
+                                                "Scans Chrome, Edge, Helium, Brave, Vivaldi, Opera, Arc, and other Chromium browsers",
+                                            )
+                                            .clicked()
+                                            {
+                                                app.import_chromium_cookie();
+                                            }
+                                            if ui_button(
+                                                ui,
+                                                "Import Firefox/Zen",
+                                                false,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .on_hover_text(
+                                                "Scans Firefox, Zen, LibreWolf, Floorp, and Waterfox profiles",
+                                            )
+                                            .clicked()
+                                            {
+                                                app.import_firefox_cookie();
+                                            }
+                                        });
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let w = (ui.available_width() - 88.0).max(120.0);
+                                            let resp = styled_text_input(
+                                                ui,
+                                                "upgrade_manual_token_input",
+                                                &mut app.token_input,
+                                                "2-... or Cookie header",
+                                                w,
+                                                32.0,
+                                                false,
+                                                None,
+                                                true,
+                                                pal,
+                                            );
+                                            let enter = resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if ui_button(ui, "Apply", false, false, 32.0, pal)
+                                                .clicked()
+                                                || enter
+                                            {
+                                                app.submit_manual_token();
+                                            }
+                                        });
+                                    });
+                            }
                         } else {
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::symmetric(16, 14))
@@ -2618,17 +2704,37 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                             {
                                                 app.cancel_browser_oauth();
                                             }
-                                        } else if ui_button(
-                                            ui,
-                                            "Import Firefox cookie",
-                                            false,
-                                            false,
-                                            32.0,
-                                            pal,
-                                        )
-                                        .clicked()
-                                        {
-                                            app.import_firefox_cookie();
+                                        } else {
+                                            if ui_button(
+                                                ui,
+                                                "Import Chrome/Edge",
+                                                false,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .on_hover_text(
+                                                "Scans Chrome, Edge, Helium, Brave, Vivaldi, Opera, Arc, and other Chromium browsers",
+                                            )
+                                            .clicked()
+                                            {
+                                                app.import_chromium_cookie();
+                                            }
+                                            if ui_button(
+                                                ui,
+                                                "Import Firefox/Zen",
+                                                false,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .on_hover_text(
+                                                "Scans Firefox, Zen, LibreWolf, Floorp, and Waterfox profiles",
+                                            )
+                                            .clicked()
+                                            {
+                                                app.import_firefox_cookie();
+                                            }
                                         }
                                     });
                                     if let Some(url) = &app.oauth_pending_url {
