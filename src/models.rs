@@ -95,20 +95,43 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
-/// Recommended playlist card for the For You tab (supports both regular and system playlists).
+/// Sub-view inside the personalized For You tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForYouTab {
+    #[default]
+    MoreOfWhatYouLike,
+    RecentlyPlayed,
+}
+
+/// How a recommended playlist/station card resolves its tracks on click/play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecommendedPlaylistSource {
+    /// Regular SoundCloud playlist (`/playlists/{id}`).
+    SoundCloudPlaylist,
+    /// SoundCloud system playlist (`/system-playlists/{urn}`), with seed fallback
+    /// so stations always resolve even if SoundCloud omits or gates a station URN.
+    SystemPlaylist {
+        urn: String,
+        fallback_track_id: Option<u64>,
+        fallback_artist_id: Option<u64>,
+    },
+}
+
+/// Recommended playlist or station card for "More of what you like".
 #[derive(Debug, Clone)]
 pub struct RecommendedPlaylist {
     pub playlist: Playlist,
-    pub system_urn: Option<String>,
+    pub source: RecommendedPlaylistSource,
     pub subtitle: Option<String>,
 }
 
-/// Aggregated on-demand recommendations payload (playlists on top, tracks on bottom).
+/// Aggregated on-demand "More of what you like" payload (mixes/stations on top, tracks on bottom).
 #[derive(Debug, Clone, Default)]
 pub struct RecommendationsData {
     pub playlists: Vec<RecommendedPlaylist>,
     pub tracks: Vec<Track>,
-    pub personalized: bool,
+    pub basis_label: Option<String>,
+    pub remote_history: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -418,5 +441,6 @@ pub enum AppEvent {
         gen: u64,
         error: String,
     },
+    PlayHistorySynced(Vec<Track>),
     AudioEnded,
 }

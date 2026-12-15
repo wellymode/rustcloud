@@ -4,6 +4,7 @@ mod api;
 mod artwork;
 mod audio;
 mod config;
+mod history;
 mod lyrics;
 mod models;
 mod platform;

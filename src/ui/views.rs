@@ -8,7 +8,7 @@ use egui::{
 use crate::api::feed::MAX_FEED_ITEMS;
 use crate::api::oauth_login::OAuthLoginMode;
 use crate::config::{ThemeMode, CACHE_LIMIT_PRESETS_MB, MIN_WINDOW_OPACITY};
-use crate::models::{FeedFilter, PlaylistFilter, SearchMode, Track};
+use crate::models::{FeedFilter, ForYouTab, PlaylistFilter, SearchMode, Track};
 use crate::ui::equalizer;
 use crate::ui::icons;
 use crate::ui::profile_view;
@@ -31,11 +31,11 @@ fn track_count_label(n: usize) -> String {
     }
 }
 
-fn playlist_count_label(n: usize) -> String {
+fn mix_count_label(n: usize) -> String {
     if n == 1 {
-        "1 playlist".to_string()
+        "1 mix".to_string()
     } else {
-        format!("{n} playlists")
+        format!("{n} mixes")
     }
 }
 
@@ -45,274 +45,546 @@ pub fn show_recommendations(
     ctx: &egui::Context,
     pal: &Palette,
 ) {
-    // ── Recommended Playlist Detail View ───────────────────────────────────────
-    if let Some(pl_id) = app.rec_selected_playlist_id {
-        if let Some(rec) = app.find_recommended_playlist(pl_id).cloned() {
-            let pl = rec.playlist;
-            let count_str = track_count_label(pl.tracks.len().max(pl.track_count));
-            section_header(ui, &pl.title, &count_str, pal);
+    // ── Recommended Mix / Station Detail View ──────────────────────────────────
+    if app.for_you_tab == ForYouTab::MoreOfWhatYouLike {
+        if let Some(pl_id) = app.rec_selected_playlist_id {
+            if let Some(rec) = app.find_recommended_playlist(pl_id).cloned() {
+                let pl = rec.playlist;
+                let count_str = if pl.tracks.is_empty() && pl.track_count == 0 {
+                    if app.rec_playlist_tracks_loading {
+                        "Loading...".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    track_count_label(pl.tracks.len().max(pl.track_count))
+                };
+                section_header(ui, &pl.title, &count_str, pal);
 
-            let mut go_back = false;
-            let mut play_all = false;
-            let mut copy_local = false;
-            let mut open_creator: Option<u64> = None;
+                let mut go_back = false;
+                let mut play_all = false;
+                let mut copy_local = false;
+                let mut open_creator: Option<u64> = None;
 
-            egui::Frame::NONE
-                .fill(pal.bg_inner_header)
-                .inner_margin(egui::Margin::symmetric(20, 12))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        let (b_rect, b_resp) =
-                            ui.allocate_exact_size(vec2(84.0, 32.0), Sense::click());
-                        if ui.is_rect_visible(b_rect) {
-                            let hov_t = ctx.animate_bool_with_time(
-                                b_resp.id.with("rh"),
-                                b_resp.hovered(),
-                                0.10,
-                            );
-                            let prs_t = ctx.animate_bool_with_time(
-                                b_resp.id.with("rp"),
-                                b_resp.is_pointer_button_down_on(),
-                                0.07,
-                            );
-                            let p = ui.painter();
-                            let bg = mix_color(
-                                mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
-                                pal.bg_active,
-                                prs_t,
-                            );
-                            let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
-                            p.rect_filled(b_rect, RADIUS_CTRL, bg);
-                            p.rect_stroke(
-                                b_rect,
-                                RADIUS_CTRL,
-                                Stroke::new(
-                                    1.0_f32,
-                                    mix_color(pal.border_subtle, pal.border_strong, hov_t),
-                                ),
-                                StrokeKind::Inside,
-                            );
-                            icons::draw_back(
-                                p,
-                                pos2(b_rect.left() + 18.0, b_rect.center().y),
-                                5.5,
-                                fg,
-                            );
-                            let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
-                            p.galley(
-                                pos2(
-                                    b_rect.left() + 32.0,
-                                    b_rect.center().y - g.size().y * 0.5,
-                                ),
-                                g,
-                                fg,
-                            );
-                        }
-                        if b_resp.clicked() {
-                            go_back = true;
-                        }
+                egui::Frame::NONE
+                    .fill(pal.bg_inner_header)
+                    .inner_margin(egui::Margin::symmetric(20, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            let (b_rect, b_resp) =
+                                ui.allocate_exact_size(vec2(84.0, 32.0), Sense::click());
+                            if ui.is_rect_visible(b_rect) {
+                                let hov_t = ctx.animate_bool_with_time(
+                                    b_resp.id.with("rh"),
+                                    b_resp.hovered(),
+                                    0.10,
+                                );
+                                let prs_t = ctx.animate_bool_with_time(
+                                    b_resp.id.with("rp"),
+                                    b_resp.is_pointer_button_down_on(),
+                                    0.07,
+                                );
+                                let p = ui.painter();
+                                let bg = mix_color(
+                                    mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
+                                    pal.bg_active,
+                                    prs_t,
+                                );
+                                let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
+                                p.rect_filled(b_rect, RADIUS_CTRL, bg);
+                                p.rect_stroke(
+                                    b_rect,
+                                    RADIUS_CTRL,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        mix_color(pal.border_subtle, pal.border_strong, hov_t),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                icons::draw_back(
+                                    p,
+                                    pos2(b_rect.left() + 18.0, b_rect.center().y),
+                                    5.5,
+                                    fg,
+                                );
+                                let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
+                                p.galley(
+                                    pos2(
+                                        b_rect.left() + 32.0,
+                                        b_rect.center().y - g.size().y * 0.5,
+                                    ),
+                                    g,
+                                    fg,
+                                );
+                            }
+                            if b_resp.clicked() {
+                                go_back = true;
+                            }
 
-                        if !pl.tracks.is_empty()
-                            && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
-                        {
-                            play_all = true;
-                        }
+                            if !pl.tracks.is_empty()
+                                && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
+                            {
+                                play_all = true;
+                            }
 
-                        if !pl.tracks.is_empty()
-                            && ui_button(ui, "Copy to local", false, false, 32.0, pal).clicked()
-                        {
-                            copy_local = true;
-                        }
+                            if !pl.tracks.is_empty()
+                                && ui_button(ui, "Copy to local", false, false, 32.0, pal).clicked()
+                            {
+                                copy_local = true;
+                            }
 
-                        if let Some(cid) = pl.creator_id {
-                            let resp = ui.add(
-                                egui::Button::new(
+                            if let Some(cid) = pl.creator_id {
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("by {}", pl.creator))
+                                            .font(regular(12.0))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                );
+                                if resp.clicked() {
+                                    open_creator = Some(cid);
+                                }
+                            } else if let Some(ref sub) = rec.subtitle {
+                                ui.label(
+                                    RichText::new(sub).font(regular(12.0)).color(TEXT_MUTED),
+                                );
+                            } else {
+                                ui.label(
                                     RichText::new(format!("by {}", pl.creator))
                                         .font(regular(12.0))
                                         .color(TEXT_SECONDARY),
-                                )
-                                .frame(false),
-                            );
-                            if resp.clicked() {
-                                open_creator = Some(cid);
+                                );
                             }
-                        } else if let Some(ref sub) = rec.subtitle {
-                            ui.label(
-                                RichText::new(sub)
-                                    .font(regular(12.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new(format!("by {}", pl.creator))
-                                    .font(regular(12.0))
-                                    .color(TEXT_SECONDARY),
-                            );
-                        }
+                        });
                     });
-                });
 
-            if go_back {
+                if go_back {
+                    app.close_recommended_playlist();
+                    return;
+                }
+                if let Some(cid) = open_creator {
+                    app.open_artist(cid);
+                    return;
+                }
+                if copy_local && !pl.tracks.is_empty() {
+                    app.duplicate_playlist_to_local(&pl.title, pl.tracks.clone());
+                }
+                if play_all && !pl.tracks.is_empty() {
+                    app.play_from_list(pl.tracks.clone(), 0);
+                }
+
+                if pl.tracks.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        let msg = if app.rec_playlist_tracks_loading {
+                            "Loading tracks..."
+                        } else {
+                            "No tracks in this mix"
+                        };
+                        ui.label(RichText::new(msg).font(regular(12.0)).color(TEXT_MUTED));
+                    });
+                    return;
+                }
+
+                let current_id = app.current_track().map(|t| t.id);
+                let loading_id = app.loading_track_id();
+                let is_playing = app.audio_snap.is_playing;
+                let can_like = app.user.is_some();
+
+                let mut play_idx: Option<usize> = None;
+                let mut toggle_like: Option<(u64, bool)> = None;
+                let mut enqueue_track: Option<Track> = None;
+                let mut pick_playlist_track: Option<Track> = None;
+                let mut open_artist: Option<u64> = None;
+
+                ScrollArea::vertical()
+                    .id_salt(("rec_playlist_tracks", pl.id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        for (idx, track) in pl.tracks.iter().enumerate() {
+                            let act = track_row_with_meta(
+                                ui,
+                                ctx,
+                                &mut app.artwork,
+                                idx,
+                                track,
+                                current_id == Some(track.id),
+                                is_playing,
+                                can_like,
+                                TrackRowMode::Standard,
+                                TrackRowMeta {
+                                    is_loading: loading_id == Some(track.id),
+                                    ..TrackRowMeta::default()
+                                },
+                                pal,
+                            );
+                            if act.play {
+                                play_idx = Some(idx);
+                            }
+                            if act.toggle_like {
+                                toggle_like = Some((track.id, !track.liked));
+                            }
+                            if act.add_to_queue {
+                                enqueue_track = Some(track.clone());
+                            }
+                            if act.add_to_playlist {
+                                pick_playlist_track = Some(track.clone());
+                            }
+                            if let Some(aid) = act.open_artist {
+                                open_artist = Some(aid);
+                            }
+                        }
+                        ui.add_space(16.0);
+                    });
+
+                if let Some(idx) = play_idx {
+                    app.play_from_list(pl.tracks, idx);
+                }
+                if let Some((tid, liked)) = toggle_like {
+                    app.toggle_like(tid, liked);
+                }
+                if let Some(track) = enqueue_track {
+                    app.enqueue_track(track);
+                }
+                if let Some(track) = pick_playlist_track {
+                    app.open_playlist_picker(track);
+                }
+                if let Some(aid) = open_artist {
+                    app.open_artist(aid);
+                }
+                return;
+            } else {
                 app.close_recommended_playlist();
-                return;
             }
-            if let Some(cid) = open_creator {
-                app.open_artist(cid);
-                return;
-            }
-            if copy_local && !pl.tracks.is_empty() {
-                app.duplicate_playlist_to_local(&pl.title, pl.tracks.clone());
-            }
-            if play_all && !pl.tracks.is_empty() {
-                app.play_from_list(pl.tracks.clone(), 0);
-            }
-
-            if pl.tracks.is_empty() {
-                ui.add_space(48.0);
-                ui.vertical_centered(|ui| {
-                    let msg = if app.rec_playlist_tracks_loading {
-                        "Loading tracks..."
-                    } else {
-                        "No tracks in this playlist"
-                    };
-                    ui.label(RichText::new(msg).font(regular(12.0)).color(TEXT_MUTED));
-                });
-                return;
-            }
-
-            let current_id = app.current_track().map(|t| t.id);
-            let loading_id = app.loading_track_id();
-            let is_playing = app.audio_snap.is_playing;
-            let can_like = app.user.is_some();
-
-            let mut play_idx: Option<usize> = None;
-            let mut toggle_like: Option<(u64, bool)> = None;
-            let mut enqueue_track: Option<Track> = None;
-            let mut pick_playlist_track: Option<Track> = None;
-            let mut open_artist: Option<u64> = None;
-
-            ScrollArea::vertical()
-                .id_salt(("rec_playlist_tracks", pl.id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    for (idx, track) in pl.tracks.iter().enumerate() {
-                        let act = track_row_with_meta(
-                            ui,
-                            ctx,
-                            &mut app.artwork,
-                            idx,
-                            track,
-                            current_id == Some(track.id),
-                            is_playing,
-                            can_like,
-                            TrackRowMode::Standard,
-                            TrackRowMeta {
-                                is_loading: loading_id == Some(track.id),
-                                ..TrackRowMeta::default()
-                            },
-                            pal,
-                        );
-                        if act.play {
-                            play_idx = Some(idx);
-                        }
-                        if act.toggle_like {
-                            toggle_like = Some((track.id, !track.liked));
-                        }
-                        if act.add_to_queue {
-                            enqueue_track = Some(track.clone());
-                        }
-                        if act.add_to_playlist {
-                            pick_playlist_track = Some(track.clone());
-                        }
-                        if let Some(aid) = act.open_artist {
-                            open_artist = Some(aid);
-                        }
-                    }
-                    ui.add_space(16.0);
-                });
-
-            if let Some(idx) = play_idx {
-                app.play_from_list(pl.tracks, idx);
-            }
-            if let Some((tid, liked)) = toggle_like {
-                app.toggle_like(tid, liked);
-            }
-            if let Some(track) = enqueue_track {
-                app.enqueue_track(track);
-            }
-            if let Some(track) = pick_playlist_track {
-                app.open_playlist_picker(track);
-            }
-            if let Some(aid) = open_artist {
-                app.open_artist(aid);
-            }
-            return;
-        } else {
-            app.close_recommended_playlist();
         }
     }
 
-    // ── Main Recommendations View (Playlists on top, Tracks on bottom) ─────────
-    let pl_count = app.rec_playlists.len();
-    let tr_count = app.rec_tracks.len();
-    let header_meta = if app.rec_loading && pl_count == 0 && tr_count == 0 {
-        "Loading...".to_string()
-    } else if pl_count > 0 && tr_count > 0 {
-        format!(
-            "{} · {}",
-            playlist_count_label(pl_count),
-            track_count_label(tr_count)
-        )
-    } else if pl_count > 0 {
-        playlist_count_label(pl_count)
-    } else if tr_count > 0 {
-        track_count_label(tr_count)
-    } else {
-        String::new()
+    // ── Header + Segmented Sub-tab Toolbar ─────────────────────────────────────
+    let (header_title, header_meta) = match app.for_you_tab {
+        ForYouTab::MoreOfWhatYouLike => {
+            let pl_count = app.rec_playlists.len();
+            let tr_count = app.rec_tracks.len();
+            let meta = if app.rec_loading && pl_count == 0 && tr_count == 0 {
+                "Loading...".to_string()
+            } else if pl_count > 0 && tr_count > 0 {
+                format!(
+                    "{} · {}",
+                    mix_count_label(pl_count),
+                    track_count_label(tr_count)
+                )
+            } else if pl_count > 0 {
+                mix_count_label(pl_count)
+            } else if tr_count > 0 {
+                track_count_label(tr_count)
+            } else {
+                String::new()
+            };
+            ("More of what you like", meta)
+        }
+        ForYouTab::RecentlyPlayed => {
+            let meta = if app.history_syncing {
+                "Syncing...".to_string()
+            } else if !app.play_history.is_empty() {
+                track_count_label(app.play_history.len())
+            } else {
+                String::new()
+            };
+            ("Recently played", meta)
+        }
     };
-    section_header(ui, "For you", &header_meta, pal);
+    section_header(ui, header_title, &header_meta, pal);
 
     let mut trigger_refresh = false;
     let mut trigger_play_tracks = false;
+    let mut trigger_play_history = false;
+    let mut trigger_more_like_recent = false;
+    let mut trigger_sync_history = false;
+    let mut trigger_clear_history = false;
+    let mut trigger_reset_basis = false;
+
+    let sel_tab = match app.for_you_tab {
+        ForYouTab::MoreOfWhatYouLike => 0,
+        ForYouTab::RecentlyPlayed => 1,
+    };
+    let has_direct = app.has_direct_token();
+    let has_history = !app.play_history.is_empty();
+    let has_rec_tracks = !app.rec_tracks.is_empty();
 
     egui::Frame::NONE
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
-            let subtitle = if app.rec_personalized {
-                "Personalized mixes and related tracks"
-            } else {
-                "Curated mixes and trending tracks"
+            let narrow = ui.available_width() < 560.0;
+            let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab| {
+                if let Some(next) = segmented_option(
+                    ui,
+                    "for_you_subtab",
+                    &["More of what you like", "Recently played"],
+                    sel_tab,
+                    pal,
+                ) {
+                    *tab = match next {
+                        1 => ForYouTab::RecentlyPlayed,
+                        _ => ForYouTab::MoreOfWhatYouLike,
+                    };
+                }
             };
-            ui.horizontal(|ui| {
+
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    show_subtab(ui, &mut app.for_you_tab);
+                    match app.for_you_tab {
+                        ForYouTab::MoreOfWhatYouLike => {
+                            if has_rec_tracks
+                                && ui_button(ui, "Play tracks", true, false, 32.0, pal).clicked()
+                            {
+                                trigger_play_tracks = true;
+                            }
+                            let lbl = if app.rec_loading { "Loading..." } else { "Refresh" };
+                            if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                && !app.rec_loading
+                            {
+                                trigger_refresh = true;
+                            }
+                        }
+                        ForYouTab::RecentlyPlayed => {
+                            if has_history
+                                && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
+                            {
+                                trigger_play_history = true;
+                            }
+                            if has_history
+                                && ui_button(ui, "More like recent", false, false, 32.0, pal)
+                                    .clicked()
+                            {
+                                trigger_more_like_recent = true;
+                            }
+                            if has_direct {
+                                let lbl = if app.history_syncing { "Syncing..." } else { "Sync" };
+                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                    && !app.history_syncing
+                                {
+                                    trigger_sync_history = true;
+                                }
+                            }
+                            if has_history
+                                && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
+                            {
+                                trigger_clear_history = true;
+                            }
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    show_subtab(ui, &mut app.for_you_tab);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        match app.for_you_tab {
+                            ForYouTab::MoreOfWhatYouLike => {
+                                let lbl = if app.rec_loading { "Loading..." } else { "Refresh" };
+                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                    && !app.rec_loading
+                                {
+                                    trigger_refresh = true;
+                                }
+                                if has_rec_tracks
+                                    && ui_button(ui, "Play tracks", true, false, 32.0, pal)
+                                        .clicked()
+                                {
+                                    trigger_play_tracks = true;
+                                }
+                            }
+                            ForYouTab::RecentlyPlayed => {
+                                if has_history
+                                    && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
+                                {
+                                    trigger_clear_history = true;
+                                }
+                                if has_direct {
+                                    let lbl =
+                                        if app.history_syncing { "Syncing..." } else { "Sync" };
+                                    if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                        && !app.history_syncing
+                                    {
+                                        trigger_sync_history = true;
+                                    }
+                                }
+                                if has_history
+                                    && ui_button(ui, "More like recent", false, false, 32.0, pal)
+                                        .clicked()
+                                {
+                                    trigger_more_like_recent = true;
+                                }
+                                if has_history
+                                    && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
+                                {
+                                    trigger_play_history = true;
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+
+            if app.for_you_tab == ForYouTab::MoreOfWhatYouLike {
+                if let Some(ref basis) = app.rec_basis_label {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(basis).font(regular(12.0)).color(TEXT_MUTED));
+                        if app.rec_recent_only || app.rec_focus_track.is_some() {
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Blend with likes")
+                                            .font(regular(11.0))
+                                            .color(pal.accent),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                trigger_reset_basis = true;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+    if trigger_refresh {
+        app.load_recommendations(true);
+    }
+    if trigger_reset_basis {
+        app.reset_recommendations_basis();
+    }
+    if trigger_play_tracks && !app.rec_tracks.is_empty() {
+        let list = app.rec_tracks.clone();
+        app.play_from_list(list, 0);
+    }
+    if trigger_play_history && !app.play_history.is_empty() {
+        let list = app.play_history.clone();
+        app.play_from_list(list, 0);
+    }
+    if trigger_more_like_recent {
+        app.discover_more_like_recent();
+    }
+    if trigger_sync_history {
+        app.sync_remote_play_history();
+    }
+    if trigger_clear_history {
+        app.clear_play_history();
+    }
+
+    // ── Sub-tab 2: Recently Played ─────────────────────────────────────────────
+    if app.for_you_tab == ForYouTab::RecentlyPlayed {
+        if app.play_history.is_empty() {
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(subtitle)
+                    RichText::new("No recently played tracks yet")
+                        .font(semibold(14.0))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Tracks you listen to will appear here and shape your mixes")
                         .font(regular(12.0))
                         .color(TEXT_MUTED),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let refresh_lbl = if app.rec_loading {
-                        "Loading..."
+                if has_direct {
+                    ui.add_space(16.0);
+                    let lbl = if app.history_syncing {
+                        "Syncing..."
                     } else {
-                        "Refresh"
+                        "Sync SoundCloud history"
                     };
-                    if ui_button(ui, refresh_lbl, false, false, 32.0, pal).clicked()
-                        && !app.rec_loading
+                    if ui_button(ui, lbl, true, false, 32.0, pal).clicked() && !app.history_syncing
                     {
-                        trigger_refresh = true;
+                        app.sync_remote_play_history();
                     }
-                    if !app.rec_tracks.is_empty()
-                        && ui_button(ui, "Play tracks", true, false, 32.0, pal).clicked()
-                    {
-                        trigger_play_tracks = true;
-                    }
-                });
+                }
             });
-        });
+            return;
+        }
 
+        let current_id = app.current_track().map(|t| t.id);
+        let loading_id = app.loading_track_id();
+        let is_playing = app.audio_snap.is_playing;
+        let can_like = app.user.is_some();
+
+        let mut play_idx: Option<usize> = None;
+        let mut toggle_like: Option<(u64, bool)> = None;
+        let mut enqueue_track: Option<Track> = None;
+        let mut pick_playlist_track: Option<Track> = None;
+        let mut open_artist: Option<u64> = None;
+
+        ScrollArea::vertical()
+            .id_salt("recently_played_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for (idx, track) in app.play_history.iter().enumerate() {
+                    let act = track_row_with_meta(
+                        ui,
+                        ctx,
+                        &mut app.artwork,
+                        idx,
+                        track,
+                        current_id == Some(track.id),
+                        is_playing,
+                        can_like,
+                        TrackRowMode::Standard,
+                        TrackRowMeta {
+                            is_loading: loading_id == Some(track.id),
+                            ..TrackRowMeta::default()
+                        },
+                        pal,
+                    );
+                    if act.play {
+                        play_idx = Some(idx);
+                    }
+                    if act.toggle_like {
+                        toggle_like = Some((track.id, !track.liked));
+                    }
+                    if act.add_to_queue {
+                        enqueue_track = Some(track.clone());
+                    }
+                    if act.add_to_playlist {
+                        pick_playlist_track = Some(track.clone());
+                    }
+                    if let Some(aid) = act.open_artist {
+                        open_artist = Some(aid);
+                    }
+                }
+                ui.add_space(16.0);
+            });
+
+        if let Some(idx) = play_idx {
+            let list = app.play_history.clone();
+            app.play_from_list(list, idx);
+        }
+        if let Some((tid, liked)) = toggle_like {
+            app.toggle_like(tid, liked);
+        }
+        if let Some(track) = enqueue_track {
+            app.enqueue_track(track);
+        }
+        if let Some(track) = pick_playlist_track {
+            app.open_playlist_picker(track);
+        }
+        if let Some(aid) = open_artist {
+            app.open_artist(aid);
+        }
+        return;
+    }
+
+    // ── Sub-tab 1: More of What You Like (Mixes/Stations top, Tracks bottom) ───
     if let Some(err) = app.rec_error.clone() {
         egui::Frame::NONE
             .fill(pal.bg_inner_header)
@@ -335,38 +607,36 @@ pub fn show_recommendations(
             });
     }
 
-    if trigger_refresh {
-        app.load_recommendations();
-    }
-    if trigger_play_tracks && !app.rec_tracks.is_empty() {
-        let list = app.rec_tracks.clone();
-        app.play_from_list(list, 0);
-    }
-
     if app.rec_playlists.is_empty() && app.rec_tracks.is_empty() {
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             if app.rec_loading {
                 ui.label(
-                    RichText::new("Loading recommendations...")
+                    RichText::new("Building mixes from your taste...")
                         .font(semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
             } else {
                 ui.label(
-                    RichText::new("No recommendations loaded yet")
+                    RichText::new("Nothing to match your taste yet")
                         .font(semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Fetch curated SoundCloud mixes and related tracks")
-                        .font(regular(12.0))
-                        .color(TEXT_MUTED),
+                    RichText::new(
+                        "Play a few tracks or sign in so mixes reflect your likes and recent plays",
+                    )
+                    .font(regular(12.0))
+                    .color(TEXT_MUTED),
                 );
                 ui.add_space(16.0);
-                if ui_button(ui, "Load recommendations", true, false, 32.0, pal).clicked() {
-                    app.load_recommendations();
+                if app.user.is_none() {
+                    if ui_button(ui, "Open account settings", true, false, 32.0, pal).clicked() {
+                        app.nav_tab = crate::models::NavTab::Settings;
+                    }
+                } else if ui_button(ui, "Build mixes", true, false, 32.0, pal).clicked() {
+                    app.load_recommendations(false);
                 }
             }
         });
@@ -389,7 +659,7 @@ pub fn show_recommendations(
         .id_salt("recommendations_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // ── TOP: Recommended Playlists Shelf ───────────────────────────────
+            // ── TOP: Personalized Mixes & Stations Shelf ───────────────────────
             if !app.rec_playlists.is_empty() {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin {
@@ -401,13 +671,13 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Playlists")
+                                RichText::new("Mixes & stations")
                                     .font(semibold(13.0))
                                     .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(playlist_count_label(app.rec_playlists.len()))
+                                    RichText::new(mix_count_label(app.rec_playlists.len()))
                                         .font(mono(11.0))
                                         .color(TEXT_MUTED),
                                 );
@@ -476,7 +746,6 @@ pub fn show_recommendations(
                                                 .and_then(|u| app.artwork.get_or_request(ctx, u));
                                             paint_square_cover(ui, art_rect, tex, false, pal);
 
-                                            // Quiet hover play chip over bottom-right corner of artwork.
                                             if hov_t > 0.02 {
                                                 let p = ui.painter();
                                                 let chip_fill = scale_alpha(pal.accent, hov_t);
@@ -568,7 +837,7 @@ pub fn show_recommendations(
                     });
             }
 
-            // ── BOTTOM: Recommended Tracks List ────────────────────────────────
+            // ── BOTTOM: Taste-Matched Tracks List ──────────────────────────────
             if !app.rec_tracks.is_empty() {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin {
@@ -580,7 +849,7 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Tracks")
+                                RichText::new("Tracks for you")
                                     .font(semibold(13.0))
                                     .color(TEXT_PRIMARY),
                             );

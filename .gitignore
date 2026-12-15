@@ -1,6 +1,7 @@
 /target
 config.json
 playlists.json
+history.json
 crash.log
 cache/
 *.pdb

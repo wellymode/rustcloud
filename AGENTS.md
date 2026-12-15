@@ -8,7 +8,7 @@ These rules are mandatory for every AI agent and contributor working on **RustCl
 - Repository: private GitHub repository `rustcloud` (`origin`, default branch `main`).
 - Never leave completed, verified work uncommitted or unpushed unless the user explicitly instructs otherwise.
 - Before committing, always inspect `git status` and `git diff --stat`:
-  - **Never commit** `config.json`, `playlists.json`, `crash.log`, `cache/`, `target/`, OAuth tokens, cookies, or temporary files (`*.tmp.*`, `*.pdb`).
+  - **Never commit** `config.json`, `playlists.json`, `history.json`, `crash.log`, `cache/`, `target/`, OAuth tokens, cookies, or temporary files (`*.tmp.*`, `*.pdb`).
   - Keep commits atomic with clear, concise commit messages describing *what* changed and *why*.
 
 ## 2. Minimal System Resource Consumption (RAM & CPU)
