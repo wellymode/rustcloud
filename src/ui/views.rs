@@ -297,19 +297,57 @@ pub fn show_recommendations(
     };
     section_header(ui, header_title, &header_meta, pal);
 
+    let has_direct = app.has_direct_token();
+    if !has_direct {
+        ui.add_space(56.0);
+        ui.vertical_centered(|ui| {
+            let heading = if app.user.is_some() {
+                "Direct SoundCloud token required"
+            } else {
+                "Sign in with a direct SoundCloud token"
+            };
+            let detail = if app.user.is_some() {
+                "SoundCloud's personal \"More of what you like\" mixes and listening history require a direct oauth_token (OAuth Allow only grants basic API access)."
+            } else {
+                "Load your personal SoundCloud mixes (\"More of what you like\") and SoundCloud listening history."
+            };
+            ui.label(
+                RichText::new(heading)
+                    .font(semibold(14.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(detail)
+                    .font(regular(12.0))
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let row_w = 340.0_f32.min(ui.available_width());
+                let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                ui.add_space(pad);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui_button(ui, "Import Firefox/Zen cookie", true, false, 34.0, pal).clicked() {
+                    app.import_firefox_cookie();
+                }
+                if ui_button(ui, "Account settings", false, false, 34.0, pal).clicked() {
+                    app.nav_tab = crate::models::NavTab::Settings;
+                }
+            });
+        });
+        return;
+    }
+
     let mut trigger_refresh = false;
     let mut trigger_play_tracks = false;
     let mut trigger_play_history = false;
-    let mut trigger_more_like_recent = false;
     let mut trigger_sync_history = false;
-    let mut trigger_clear_history = false;
-    let mut trigger_reset_basis = false;
 
     let sel_tab = match app.for_you_tab {
         ForYouTab::MoreOfWhatYouLike => 0,
         ForYouTab::RecentlyPlayed => 1,
     };
-    let has_direct = app.has_direct_token();
     let has_history = !app.play_history.is_empty();
     let has_rec_tracks = !app.rec_tracks.is_empty();
 
@@ -317,7 +355,7 @@ pub fn show_recommendations(
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
-            let narrow = ui.available_width() < 560.0;
+            let narrow = ui.available_width() < 520.0;
             let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab| {
                 if let Some(next) = segmented_option(
                     ui,
@@ -357,24 +395,15 @@ pub fn show_recommendations(
                             {
                                 trigger_play_history = true;
                             }
-                            if has_history
-                                && ui_button(ui, "More like recent", false, false, 32.0, pal)
-                                    .clicked()
+                            let lbl = if app.history_syncing {
+                                "Loading..."
+                            } else {
+                                "Refresh"
+                            };
+                            if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                && !app.history_syncing
                             {
-                                trigger_more_like_recent = true;
-                            }
-                            if has_direct {
-                                let lbl = if app.history_syncing { "Syncing..." } else { "Sync" };
-                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
-                                    && !app.history_syncing
-                                {
-                                    trigger_sync_history = true;
-                                }
-                            }
-                            if has_history
-                                && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
-                            {
-                                trigger_clear_history = true;
+                                trigger_sync_history = true;
                             }
                         }
                     }
@@ -400,25 +429,15 @@ pub fn show_recommendations(
                                 }
                             }
                             ForYouTab::RecentlyPlayed => {
-                                if has_history
-                                    && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
+                                let lbl = if app.history_syncing {
+                                    "Loading..."
+                                } else {
+                                    "Refresh"
+                                };
+                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                    && !app.history_syncing
                                 {
-                                    trigger_clear_history = true;
-                                }
-                                if has_direct {
-                                    let lbl =
-                                        if app.history_syncing { "Syncing..." } else { "Sync" };
-                                    if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
-                                        && !app.history_syncing
-                                    {
-                                        trigger_sync_history = true;
-                                    }
-                                }
-                                if has_history
-                                    && ui_button(ui, "More like recent", false, false, 32.0, pal)
-                                        .clicked()
-                                {
-                                    trigger_more_like_recent = true;
+                                    trigger_sync_history = true;
                                 }
                                 if has_history
                                     && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
@@ -430,38 +449,10 @@ pub fn show_recommendations(
                     });
                 });
             }
-
-            if app.for_you_tab == ForYouTab::MoreOfWhatYouLike {
-                if let Some(ref basis) = app.rec_basis_label {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(basis).font(regular(12.0)).color(TEXT_MUTED));
-                        if app.rec_recent_only || app.rec_focus_track.is_some() {
-                            ui.add_space(8.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Blend with likes")
-                                            .font(regular(11.0))
-                                            .color(pal.accent),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                trigger_reset_basis = true;
-                            }
-                        }
-                    });
-                }
-            }
         });
 
     if trigger_refresh {
-        app.load_recommendations(true);
-    }
-    if trigger_reset_basis {
-        app.reset_recommendations_basis();
+        app.load_recommendations();
     }
     if trigger_play_tracks && !app.rec_tracks.is_empty() {
         let list = app.rec_tracks.clone();
@@ -471,41 +462,28 @@ pub fn show_recommendations(
         let list = app.play_history.clone();
         app.play_from_list(list, 0);
     }
-    if trigger_more_like_recent {
-        app.discover_more_like_recent();
-    }
     if trigger_sync_history {
         app.sync_remote_play_history();
     }
-    if trigger_clear_history {
-        app.clear_play_history();
-    }
 
-    // ── Sub-tab 2: Recently Played ─────────────────────────────────────────────
+    // ── Sub-tab 2: Recently Played (SoundCloud Library) ────────────────────────
     if app.for_you_tab == ForYouTab::RecentlyPlayed {
         if app.play_history.is_empty() {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
+                let heading = if app.history_syncing || app.rec_loading {
+                    "Loading SoundCloud listening history..."
+                } else {
+                    "No SoundCloud listening history yet"
+                };
                 ui.label(
-                    RichText::new("No recently played tracks yet")
+                    RichText::new(heading)
                         .font(semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Tracks you listen to will appear here and shape your mixes")
-                        .font(regular(12.0))
-                        .color(TEXT_MUTED),
-                );
-                if has_direct {
+                if !app.history_syncing && !app.rec_loading {
                     ui.add_space(16.0);
-                    let lbl = if app.history_syncing {
-                        "Syncing..."
-                    } else {
-                        "Sync SoundCloud history"
-                    };
-                    if ui_button(ui, lbl, true, false, 32.0, pal).clicked() && !app.history_syncing
-                    {
+                    if ui_button(ui, "Refresh", true, false, 32.0, pal).clicked() {
                         app.sync_remote_play_history();
                     }
                 }
@@ -612,31 +590,19 @@ pub fn show_recommendations(
         ui.vertical_centered(|ui| {
             if app.rec_loading {
                 ui.label(
-                    RichText::new("Building mixes from your taste...")
+                    RichText::new("Loading SoundCloud recommendations...")
                         .font(semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
             } else {
                 ui.label(
-                    RichText::new("Nothing to match your taste yet")
+                    RichText::new("No SoundCloud recommendations loaded yet")
                         .font(semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "Play a few tracks or sign in so mixes reflect your likes and recent plays",
-                    )
-                    .font(regular(12.0))
-                    .color(TEXT_MUTED),
-                );
                 ui.add_space(16.0);
-                if app.user.is_none() {
-                    if ui_button(ui, "Open account settings", true, false, 32.0, pal).clicked() {
-                        app.nav_tab = crate::models::NavTab::Settings;
-                    }
-                } else if ui_button(ui, "Build mixes", true, false, 32.0, pal).clicked() {
-                    app.load_recommendations(false);
+                if ui_button(ui, "Refresh", true, false, 32.0, pal).clicked() {
+                    app.load_recommendations();
                 }
             }
         });
@@ -671,7 +637,7 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Mixes & stations")
+                                RichText::new("Playlists")
                                     .font(semibold(13.0))
                                     .color(TEXT_PRIMARY),
                             );
@@ -849,7 +815,7 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Tracks for you")
+                                RichText::new("Tracks")
                                     .font(semibold(13.0))
                                     .color(TEXT_PRIMARY),
                             );

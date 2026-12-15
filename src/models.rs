@@ -95,7 +95,7 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
-/// Sub-view inside the personalized For You tab.
+/// Sub-view inside the personalized For You tab (matches SoundCloud Discover & Library).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ForYouTab {
     #[default]
@@ -103,35 +103,21 @@ pub enum ForYouTab {
     RecentlyPlayed,
 }
 
-/// How a recommended playlist/station card resolves its tracks on click/play.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecommendedPlaylistSource {
-    /// Regular SoundCloud playlist (`/playlists/{id}`).
-    SoundCloudPlaylist,
-    /// SoundCloud system playlist (`/system-playlists/{urn}`), with seed fallback
-    /// so stations always resolve even if SoundCloud omits or gates a station URN.
-    SystemPlaylist {
-        urn: String,
-        fallback_track_id: Option<u64>,
-        fallback_artist_id: Option<u64>,
-    },
-}
-
-/// Recommended playlist or station card for "More of what you like".
+/// Recommended playlist or mix card returned directly by SoundCloud `/mixed-selections`.
 #[derive(Debug, Clone)]
 pub struct RecommendedPlaylist {
     pub playlist: Playlist,
-    pub source: RecommendedPlaylistSource,
+    pub system_urn: Option<String>,
     pub subtitle: Option<String>,
 }
 
-/// Aggregated on-demand "More of what you like" payload (mixes/stations on top, tracks on bottom).
+/// Pure SoundCloud recommendations payload (mixes/playlists on top, tracks on bottom,
+/// plus cloud listening history from `/me/play-history/tracks`).
 #[derive(Debug, Clone, Default)]
 pub struct RecommendationsData {
     pub playlists: Vec<RecommendedPlaylist>,
     pub tracks: Vec<Track>,
-    pub basis_label: Option<String>,
-    pub remote_history: Vec<Track>,
+    pub play_history: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

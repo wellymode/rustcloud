@@ -24,7 +24,6 @@ use winit::window::{ResizeDirection, Window};
 
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::oauth_login::{import_firefox_oauth_token, run_browser_oauth_flow, OAuthLoginMode};
-use crate::api::recommendations::RecommendationInput;
 use crate::api::SoundCloudClient;
 use crate::artwork::ArtworkCache;
 use crate::audio::{
@@ -32,9 +31,6 @@ use crate::audio::{
     PlayTrackRequest, PlaybackSnapshot,
 };
 use crate::config::{extract_smart_token, AppConfig, ThemeMode, MIN_WINDOW_OPACITY};
-use crate::history::{
-    load_history, merge_remote_history, record_play, resolve_history_path, save_history,
-};
 use crate::lyrics::{fetch_lyrics, normalize_soundcloud_meta};
 use crate::models::{
     AppEvent, FeedFilter, FeedItem, ForYouTab, LyricsData, LyricsState, NavTab, Notice, NoticeKind,
@@ -148,21 +144,16 @@ pub struct RustCloudApp {
     pub feed_error: Option<String>,
     feed_gen: u64,
 
-    // "More of what you like" & Recently played (strictly on-demand, bounded)
+    // SoundCloud "More of what you like" & Library "Recently played" (strictly on-demand)
     pub for_you_tab: ForYouTab,
     pub rec_playlists: Vec<RecommendedPlaylist>,
     pub rec_tracks: Vec<Track>,
-    pub rec_basis_label: Option<String>,
-    pub rec_recent_only: bool,
-    pub rec_focus_track: Option<Track>,
-    rec_refresh_step: usize,
     pub rec_loading: bool,
     pub rec_loaded_once: bool,
     pub rec_error: Option<String>,
     pub rec_selected_playlist_id: Option<u64>,
     pub rec_playlist_tracks_loading: bool,
     rec_gen: u64,
-    history_path: PathBuf,
     pub play_history: Vec<Track>,
     pub history_syncing: bool,
 
@@ -320,8 +311,6 @@ impl RustCloudApp {
         let vol = cfg.volume;
         let local_playlists_path = resolve_local_playlists_path(&cfg_path);
         let local_playlists = load_local_playlists(&local_playlists_path);
-        let history_path = resolve_history_path(&cfg_path);
-        let play_history = load_history(&history_path);
         let startup_cache_limit = cfg.audio_cache_limit_mb;
         let audio_startup = audio.clone();
         rt.spawn(async move {
@@ -408,18 +397,13 @@ impl RustCloudApp {
             for_you_tab: ForYouTab::MoreOfWhatYouLike,
             rec_playlists: Vec::new(),
             rec_tracks: Vec::new(),
-            rec_basis_label: None,
-            rec_recent_only: false,
-            rec_focus_track: None,
-            rec_refresh_step: 0,
             rec_loading: false,
             rec_loaded_once: false,
             rec_error: None,
             rec_selected_playlist_id: None,
             rec_playlist_tracks_loading: false,
             rec_gen: 0,
-            history_path,
-            play_history,
+            play_history: Vec::new(),
             history_syncing: false,
             playlists: Vec::new(),
             playlists_loading: false,
@@ -1061,10 +1045,9 @@ impl RustCloudApp {
         self.rec_playlists.shrink_to_fit();
         self.rec_tracks.clear();
         self.rec_tracks.shrink_to_fit();
-        self.rec_basis_label = None;
-        self.rec_recent_only = false;
-        self.rec_focus_track = None;
-        self.rec_refresh_step = 0;
+        self.play_history.clear();
+        self.play_history.shrink_to_fit();
+        self.history_syncing = false;
         self.rec_loading = false;
         self.rec_loaded_once = false;
         self.rec_error = None;
@@ -1083,17 +1066,6 @@ impl RustCloudApp {
         self.rec_playlist_tracks_loading = false;
     }
 
-    fn persist_play_history(&self) {
-        let _ = save_history(&self.history_path, &self.play_history);
-    }
-
-    pub fn clear_play_history(&mut self) {
-        self.play_history.clear();
-        self.play_history.shrink_to_fit();
-        self.persist_play_history();
-        self.push_info("Cleared recently played history");
-    }
-
     pub fn sync_remote_play_history(&mut self) {
         if self.history_syncing || !self.has_direct_token() {
             return;
@@ -1103,92 +1075,28 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            let tracks = client.fetch_remote_play_history(30).await.unwrap_or_default();
+            let tracks = client.fetch_remote_play_history(40).await.unwrap_or_default();
             let _ = tx.send(AppEvent::PlayHistorySynced(tracks));
             wake();
         });
     }
 
-    /// Switches to "More of what you like" seeded from recent plays (or a specific track).
-    pub fn discover_more_like_recent(&mut self) {
-        self.for_you_tab = ForYouTab::MoreOfWhatYouLike;
-        self.rec_selected_playlist_id = None;
-        self.rec_focus_track = None;
-        self.rec_recent_only = true;
-        self.rec_refresh_step = 0;
-        self.load_recommendations(false);
-    }
-
-    pub fn reset_recommendations_basis(&mut self) {
-        self.rec_focus_track = None;
-        self.rec_recent_only = false;
-        self.rec_refresh_step = 0;
-        self.load_recommendations(false);
-    }
-
-    /// Fetches taste-based "More of what you like" mixes/stations (top) and tracks (bottom)
-    /// strictly on demand. When `advance_seeds` is true (Refresh button), rotates the seed
-    /// window so the user gets fresh taste-matched discoveries.
-    pub fn load_recommendations(&mut self, advance_seeds: bool) {
-        if self.rec_loading {
+    /// Fetches SoundCloud's own "More of what you like" (`/mixed-selections`) and
+    /// cloud listening history (`/me/play-history/tracks`) strictly on demand.
+    pub fn load_recommendations(&mut self) {
+        if self.rec_loading || !self.has_direct_token() {
             return;
-        }
-        if advance_seeds {
-            self.rec_refresh_step = self.rec_refresh_step.wrapping_add(1);
         }
         self.rec_gen = self.rec_gen.wrapping_add(1);
         let gen = self.rec_gen;
         self.rec_loading = true;
         self.rec_error = None;
 
-        // Assemble recent pool: currently playing track first, then persisted listening history.
-        let mut recent_tracks = Vec::with_capacity(self.play_history.len() + 1);
-        let mut seen_recent = HashSet::with_capacity(self.play_history.len() + 1);
-        if let Some(cur) = self.current_track() {
-            if seen_recent.insert(cur.id) {
-                recent_tracks.push(cur.clone());
-            }
-        }
-        for t in &self.play_history {
-            if seen_recent.insert(t.id) {
-                recent_tracks.push(t.clone());
-            }
-        }
-
-        // Fallback library tracks (from playlists & Following feed) if likes+recent are sparse.
-        let mut library_tracks = Vec::new();
-        if recent_tracks.len() + self.likes.len() < 6 {
-            let mut seen_lib = HashSet::new();
-            for pl in self.local_playlists.iter().chain(self.playlists.iter()) {
-                for t in pl.tracks.iter().take(6) {
-                    if seen_lib.insert(t.id) {
-                        library_tracks.push(t.clone());
-                    }
-                }
-            }
-            for item in self.feed_items.iter().take(12) {
-                if seen_lib.insert(item.track.id) {
-                    library_tracks.push(item.track.clone());
-                }
-            }
-        }
-
-        let input = RecommendationInput {
-            user_id: self.user.as_ref().map(|u| u.id),
-            user_is_go_plus: self.user.as_ref().is_some_and(|u| u.is_go_plus),
-            recent_tracks,
-            liked_tracks: self.likes.iter().take(120).cloned().collect(),
-            library_tracks,
-            recent_only: self.rec_recent_only,
-            focus_track: self.rec_focus_track.clone(),
-            refresh_step: self.rec_refresh_step,
-        };
-
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_recommendations(input).await {
+            match client.fetch_recommendations().await {
                 Ok(data) => {
                     let _ = tx.send(AppEvent::RecommendationsLoaded { gen, data });
                 }
@@ -1219,13 +1127,13 @@ impl RustCloudApp {
 
         let gen = self.rec_gen;
         self.rec_playlist_tracks_loading = true;
-        let source = rec.source;
+        let system_urn = rec.system_urn;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
             match client
-                .fetch_recommended_playlist_tracks(playlist_id, &source)
+                .fetch_recommended_playlist_tracks(playlist_id, system_urn.as_deref())
                 .await
             {
                 Ok(tracks) => {
@@ -1804,8 +1712,6 @@ impl RustCloudApp {
         }
         let track = pending.track;
         self.playing_track = Some(track.clone());
-        record_play(&mut self.play_history, track.clone());
-        self.persist_play_history();
         self.stream_quality = Some(quality);
         self.is_buffering = false;
         self.scrub_secs = None;
@@ -2090,10 +1996,6 @@ impl RustCloudApp {
                 self.playing_track = self.queue.get(idx).cloned();
             }
             if let Some(track) = self.current_track().cloned() {
-                if self.play_history.first().map(|t| t.id) != Some(track.id) {
-                    record_play(&mut self.play_history, track.clone());
-                    self.persist_play_history();
-                }
                 let norm = normalize_soundcloud_meta(&track.artist, &track.title);
                 self.lyrics_manual_artist = norm.artist;
                 self.lyrics_manual_title = norm.title;
@@ -2135,8 +2037,8 @@ impl RustCloudApp {
                     self.load_playlists();
                     if self.nav_tab == NavTab::Following {
                         self.load_following_feed(false);
-                    } else if self.nav_tab == NavTab::ForYou {
-                        self.load_recommendations(false);
+                    } else if self.nav_tab == NavTab::ForYou && self.has_direct_token() {
+                        self.load_recommendations();
                     }
                 }
                 AppEvent::AuthFailed(err) => {
@@ -2187,8 +2089,6 @@ impl RustCloudApp {
                     self.load_playlists();
                     if self.nav_tab == NavTab::Following {
                         self.load_following_feed(false);
-                    } else if self.nav_tab == NavTab::ForYou {
-                        self.load_recommendations(false);
                     }
                 }
                 AppEvent::SearchResults {
@@ -2486,14 +2386,6 @@ impl RustCloudApp {
                                 }
                             }
                         }
-                        // If user opened "For you" before likes finished loading and it came back empty,
-                        // now that real likes are here, populate "More of what you like" once.
-                        if self.nav_tab == NavTab::ForYou
-                            && self.rec_tracks.is_empty()
-                            && !self.rec_loading
-                        {
-                            self.load_recommendations(false);
-                        }
                     }
                 }
                 AppEvent::LikesFailed(err) => {
@@ -2634,15 +2526,12 @@ impl RustCloudApp {
                     for rp in &mut data.playlists {
                         self.stamp_known_likes(&mut rp.playlist.tracks);
                     }
-                    if !data.remote_history.is_empty() {
-                        self.stamp_known_likes(&mut data.remote_history);
-                        if merge_remote_history(&mut self.play_history, data.remote_history) {
-                            self.persist_play_history();
-                        }
-                    }
+                    self.stamp_known_likes(&mut data.play_history);
                     self.rec_playlists = data.playlists;
                     self.rec_tracks = data.tracks;
-                    self.rec_basis_label = data.basis_label;
+                    if !data.play_history.is_empty() {
+                        self.play_history = data.play_history;
+                    }
                 }
                 AppEvent::RecommendationsFailed { gen, error } => {
                     if gen != self.rec_gen {
@@ -2684,12 +2573,8 @@ impl RustCloudApp {
                 }
                 AppEvent::PlayHistorySynced(mut tracks) => {
                     self.history_syncing = false;
-                    if !tracks.is_empty() {
-                        self.stamp_known_likes(&mut tracks);
-                        if merge_remote_history(&mut self.play_history, tracks) {
-                            self.persist_play_history();
-                        }
-                    }
+                    self.stamp_known_likes(&mut tracks);
+                    self.play_history = tracks;
                 }
                 AppEvent::AudioEnded => {
                     if self.pending_load.is_none() {
@@ -3181,10 +3066,11 @@ impl RustCloudApp {
                             if resp.clicked() {
                                 self.nav_tab = tab;
                                 if tab == NavTab::ForYou
+                                    && self.has_direct_token()
                                     && !self.rec_loaded_once
                                     && !self.rec_loading
                                 {
-                                    self.load_recommendations(false);
+                                    self.load_recommendations();
                                 } else if tab == NavTab::Search {
                                     self.focus_search_next_frame = true;
                                 } else if tab == NavTab::Following
