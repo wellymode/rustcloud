@@ -208,11 +208,18 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
             if back_button(ui, ctx, pal) {
                 go_back = true;
             }
-            ui.label(
-                RichText::new(&header_title)
-                    .font(semibold(14.0))
-                    .color(TEXT_PRIMARY),
-            );
+            let title_max_w = (h_rect.width() - 40.0 - 44.0 - 150.0).max(80.0);
+            ui.scope(|ui| {
+                ui.set_max_width(title_max_w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&header_title)
+                            .font(semibold(14.0))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(ref url) = permalink {

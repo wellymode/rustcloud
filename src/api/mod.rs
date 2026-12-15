@@ -7,6 +7,7 @@ pub mod oauth_login;
 pub mod oauth_stream;
 pub mod recommendations;
 pub mod stream;
+pub mod updates;
 pub mod users;
 
 use std::sync::Arc;

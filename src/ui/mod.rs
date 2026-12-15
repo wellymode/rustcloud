@@ -28,6 +28,7 @@ use crate::api::browser_cookies::{
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
 use crate::api::oauth_login::{run_browser_oauth_flow, OAuthLoginMode};
 use crate::api::recommendations::RecommendationInput;
+use crate::api::updates::{check_github_updates, UpdateStatus};
 use crate::api::SoundCloudClient;
 use crate::artwork::ArtworkCache;
 use crate::audio::{
@@ -189,6 +190,7 @@ pub struct RustCloudApp {
     // Disk cache stats cache (avoids fs::read_dir every frame in Settings)
     cache_stats_cached: (u64, usize),
     cache_stats_updated_at: f64,
+    pub update_status: UpdateStatus,
 
     // Queue & Playback
     pub queue: Vec<Track>,
@@ -440,6 +442,7 @@ impl RustCloudApp {
             playlist_picker_opened_this_frame: false,
             cache_stats_cached: (0, 0),
             cache_stats_updated_at: -10.0,
+            update_status: UpdateStatus::Idle,
             queue: Vec::new(),
             queue_index: None,
             playing_track: None,
@@ -658,6 +661,21 @@ impl RustCloudApp {
                 self.push_error("No active SoundCloud oauth_token found in Firefox/Zen profiles");
             }
         }
+    }
+
+    pub fn check_for_updates(&mut self) {
+        if matches!(self.update_status, UpdateStatus::Checking) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let http = self.client.http_client();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            let status = check_github_updates(&http).await;
+            let _ = tx.send(AppEvent::UpdateCheckCompleted(status));
+            wake();
+        });
     }
 
     pub fn submit_manual_token(&mut self) {
@@ -2680,6 +2698,24 @@ impl RustCloudApp {
                     }
                     self.rec_playlist_tracks_loading = false;
                     self.push_error(format!("Playlist error: {error}"));
+                }
+                AppEvent::UpdateCheckCompleted(status) => {
+                    match &status {
+                        UpdateStatus::UpToDate { latest } => {
+                            self.push_info(format!("RustCloud is up to date ({latest})"));
+                        }
+                        UpdateStatus::UpdateAvailable { latest, .. } => {
+                            self.push_info(format!("Update available: {latest}"));
+                        }
+                        UpdateStatus::NoReleasesYet => {
+                            self.push_info("No public releases published yet");
+                        }
+                        UpdateStatus::Error(err) => {
+                            self.push_error(format!("Update check failed: {err}"));
+                        }
+                        UpdateStatus::Idle | UpdateStatus::Checking => {}
+                    }
+                    self.update_status = status;
                 }
                 AppEvent::AudioEnded => {
                     if self.pending_load.is_none() {

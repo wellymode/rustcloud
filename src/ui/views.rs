@@ -7,6 +7,7 @@ use egui::{
 
 use crate::api::feed::MAX_FEED_ITEMS;
 use crate::api::oauth_login::OAuthLoginMode;
+use crate::api::updates::{UpdateStatus, APP_VERSION};
 use crate::config::{ThemeMode, CACHE_LIMIT_PRESETS_MB, MIN_WINDOW_OPACITY};
 use crate::models::{FeedFilter, ForYouTab, PlaylistFilter, SearchMode, Track};
 use crate::ui::equalizer;
@@ -313,7 +314,23 @@ pub fn show_recommendations(
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
-            let narrow = ui.available_width() < 560.0;
+            let min_single_row_w = match app.for_you_tab {
+                ForYouTab::MoreOfWhatYouLike => {
+                    if has_rec_tracks {
+                        540.0
+                    } else {
+                        430.0
+                    }
+                }
+                ForYouTab::RecentlyPlayed => {
+                    if has_history {
+                        660.0
+                    } else {
+                        340.0
+                    }
+                }
+            };
+            let narrow = ui.available_width() < min_single_row_w;
             let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab| {
                 if let Some(next) = segmented_option(
                     ui,
@@ -330,43 +347,51 @@ pub fn show_recommendations(
             };
 
             if narrow {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    show_subtab(ui, &mut app.for_you_tab);
-                    match app.for_you_tab {
-                        ForYouTab::MoreOfWhatYouLike => {
-                            if has_rec_tracks
-                                && ui_button(ui, "Play tracks", true, false, 32.0, pal).clicked()
-                            {
-                                trigger_play_tracks = true;
+                show_subtab(ui, &mut app.for_you_tab);
+                let has_actions = match app.for_you_tab {
+                    ForYouTab::MoreOfWhatYouLike => true,
+                    ForYouTab::RecentlyPlayed => has_history,
+                };
+                if has_actions {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        match app.for_you_tab {
+                            ForYouTab::MoreOfWhatYouLike => {
+                                if has_rec_tracks
+                                    && ui_button(ui, "Play tracks", true, false, 32.0, pal)
+                                        .clicked()
+                                {
+                                    trigger_play_tracks = true;
+                                }
+                                let lbl = if app.rec_loading { "Loading..." } else { "Refresh" };
+                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                    && !app.rec_loading
+                                {
+                                    trigger_refresh = true;
+                                }
                             }
-                            let lbl = if app.rec_loading { "Loading..." } else { "Refresh" };
-                            if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
-                                && !app.rec_loading
-                            {
-                                trigger_refresh = true;
+                            ForYouTab::RecentlyPlayed => {
+                                if has_history
+                                    && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
+                                {
+                                    trigger_play_history = true;
+                                }
+                                if has_history
+                                    && ui_button(ui, "More like recent", false, false, 32.0, pal)
+                                        .clicked()
+                                {
+                                    trigger_more_like_recent = true;
+                                }
+                                if has_history
+                                    && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
+                                {
+                                    trigger_clear_history = true;
+                                }
                             }
                         }
-                        ForYouTab::RecentlyPlayed => {
-                            if has_history
-                                && ui_button(ui, "Play all", true, false, 32.0, pal).clicked()
-                            {
-                                trigger_play_history = true;
-                            }
-                            if has_history
-                                && ui_button(ui, "More like recent", false, false, 32.0, pal)
-                                    .clicked()
-                            {
-                                trigger_more_like_recent = true;
-                            }
-                            if has_history
-                                && ui_button(ui, "Clear", false, false, 32.0, pal).clicked()
-                            {
-                                trigger_clear_history = true;
-                            }
-                        }
-                    }
-                });
+                    });
+                }
             } else {
                 ui.horizontal(|ui| {
                     show_subtab(ui, &mut app.for_you_tab);
@@ -1311,7 +1336,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
-            let narrow = ui.available_width() < 400.0;
+            let narrow = ui.available_width() < 460.0;
             let sel = match app.feed_filter {
                 FeedFilter::All => 0,
                 FeedFilter::UploadsOnly => 1,
@@ -1326,17 +1351,18 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             };
 
             if narrow {
+                if let Some(next) = segmented_option(
+                    ui,
+                    "following_filter",
+                    &["All", "Uploads", "Reposts"],
+                    sel,
+                    pal,
+                ) {
+                    apply_filter(next, &mut app.feed_filter);
+                }
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if let Some(next) = segmented_option(
-                        ui,
-                        "following_filter",
-                        &["All", "Uploads", "Reposts"],
-                        sel,
-                        pal,
-                    ) {
-                        apply_filter(next, &mut app.feed_filter);
-                    }
                     if ui_button(ui, "Play all", true, false, 32.0, pal).clicked() {
                         trigger_play_all = true;
                     }
@@ -2956,11 +2982,110 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                             });
                     });
 
+                    // ── Updates ────────────────────────────────────────────────
+                    settings_section_label(ui, "Updates", false);
+                    settings_card(ui, content_w, pal, |ui| {
+                        let checking = matches!(app.update_status, UpdateStatus::Checking);
+                        let subtitle = match &app.update_status {
+                            UpdateStatus::Idle => format!("Current version: v{APP_VERSION}"),
+                            UpdateStatus::Checking => {
+                                format!("v{APP_VERSION} · Checking GitHub releases...")
+                            }
+                            UpdateStatus::UpToDate { latest } => {
+                                format!("v{APP_VERSION} · Up to date ({latest})")
+                            }
+                            UpdateStatus::UpdateAvailable { latest, .. } => {
+                                format!("v{APP_VERSION} · New version {latest} available")
+                            }
+                            UpdateStatus::NoReleasesYet => {
+                                format!("v{APP_VERSION} · No public releases published yet")
+                            }
+                            UpdateStatus::Error(err) => {
+                                format!("v{APP_VERSION} · {err}")
+                            }
+                        };
+
+                        let download_info = match &app.update_status {
+                            UpdateStatus::UpdateAvailable {
+                                latest,
+                                download_url,
+                                release_url,
+                            } => Some((latest.clone(), download_url.clone(), release_url.clone())),
+                            _ => None,
+                        };
+
+                        setting_row(
+                            ui,
+                            "RustCloud updates",
+                            Some(&subtitle),
+                            152.0,
+                            |ui| {
+                                let lbl = if checking {
+                                    "Checking..."
+                                } else {
+                                    "Check for updates"
+                                };
+                                if ui_button(
+                                    ui,
+                                    lbl,
+                                    download_info.is_none(),
+                                    false,
+                                    32.0,
+                                    pal,
+                                )
+                                .clicked()
+                                    && !checking
+                                {
+                                    app.check_for_updates();
+                                }
+                            },
+                        );
+
+                        if let Some((latest, download_url, release_url)) = download_info {
+                            card_divider(ui, pal);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(16, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                        if ui_button(
+                                            ui,
+                                            &format!("Download {latest}"),
+                                            true,
+                                            false,
+                                            32.0,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = webbrowser::open(&download_url);
+                                        }
+                                        if release_url != download_url
+                                            && ui_button(
+                                                ui,
+                                                "Release notes",
+                                                false,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = webbrowser::open(&release_url);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+
                     ui.add_space(20.0);
                     ui.label(
-                        RichText::new("RustCloud · Engine base from MotlySCL (GPL-3.0) · Lyrics by LRCLIB")
-                            .font(mono(11.0))
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "RustCloud v{APP_VERSION} · Engine base from MotlySCL (GPL-3.0) · Lyrics by LRCLIB"
+                        ))
+                        .font(mono(11.0))
+                        .color(TEXT_MUTED),
                     );
                 });
         });

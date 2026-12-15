@@ -1,4 +1,6 @@
 /target
+/dist
+/installer/target
 config.json
 playlists.json
 history.json

@@ -438,5 +438,6 @@ pub enum AppEvent {
         gen: u64,
         error: String,
     },
+    UpdateCheckCompleted(crate::api::updates::UpdateStatus),
     AudioEnded,
 }
