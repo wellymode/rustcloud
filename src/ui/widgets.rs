@@ -77,10 +77,11 @@ pub fn paint_marquee_text(
     let y = clip.center().y - galley.size().y * 0.5;
 
     let mut offset_x = 0.0_f32;
-    if animate && text_w > clip_w + 2.0 {
+    let window_focused = ui.ctx().input(|i| i.focused);
+    if animate && window_focused && text_w > clip_w + 2.0 {
         let overflow = text_w - clip_w + 8.0;
-        let hold_s = 1.6_f64;
-        let travel_s = (f64::from(overflow) / 34.0).clamp(1.4, 8.0);
+        let hold_s = 2.2_f64;
+        let travel_s = (f64::from(overflow) / 30.0).clamp(1.6, 8.5);
         let cycle_s = 2.0 * (hold_s + travel_s);
         let now = ui.input(|i| i.time);
         let phase = now % cycle_s;
@@ -99,13 +100,13 @@ pub fn paint_marquee_text(
 
         offset_x = (overflow as f64 * frac) as f32;
 
-        // Smooth 30fps while gliding, slow wakeup while resting at either end.
+        // Low-CPU 20fps while gliding, 4Hz while resting at either end; 0fps when unfocused.
         let in_motion = (phase >= hold_s && phase < hold_s + travel_s)
             || (phase >= 2.0 * hold_s + travel_s);
         let delay = if in_motion {
-            Duration::from_millis(33)
+            Duration::from_millis(50)
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(250)
         };
         ui.ctx().request_repaint_after(delay);
     }
@@ -799,7 +800,7 @@ pub fn track_row_with_meta(
         &track.title,
         semibold(13.0),
         title_color,
-        is_current || hovered,
+        (is_current && is_playing) || hovered,
     );
 
     let sub_clip = if meta.is_repost {

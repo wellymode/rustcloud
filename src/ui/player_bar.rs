@@ -121,7 +121,7 @@ pub fn show_player_bar(
                 0.0
             };
             let text_w = (left_rect.right() - ui.cursor().left() - btns_reserve - 4.0).max(40.0);
-            let (txt_rect, _) = ui.allocate_exact_size(vec2(text_w, 40.0), Sense::hover());
+            let (txt_rect, txt_resp) = ui.allocate_exact_size(vec2(text_w, 40.0), Sense::hover());
 
             if let Some(track) = current_track {
                 let t_clip = Rect::from_min_size(
@@ -132,7 +132,15 @@ pub fn show_player_bar(
                     pos2(txt_rect.left(), txt_rect.center().y + 1.0),
                     vec2(text_w, 18.0),
                 );
-                paint_marquee_text(ui, t_clip, &track.title, semibold(13.0), TEXT_PRIMARY, true);
+                let animate_marquee = is_playing || txt_resp.hovered();
+                paint_marquee_text(
+                    ui,
+                    t_clip,
+                    &track.title,
+                    semibold(13.0),
+                    TEXT_PRIMARY,
+                    animate_marquee,
+                );
 
                 let mut artist_hovered = false;
                 if let Some(aid) = track.artist_id {
@@ -156,7 +164,7 @@ pub fn show_player_bar(
                     } else {
                         TEXT_SECONDARY
                     },
-                    true,
+                    animate_marquee || artist_hovered,
                 );
                 if artist_hovered {
                     let g = ui

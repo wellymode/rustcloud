@@ -95,28 +95,32 @@ impl GlState {
             }
         }
 
-        // Request an 8-bit framebuffer alpha channel for true per-pixel background translucency
-        // (DWM on Windows composites framebuffer alpha directly via `with_transparent(true)`
-        // without requiring legacy `WGL_TRANSPARENT_ARB`).
-        let mut template = ConfigTemplateBuilder::new()
-            .prefer_hardware_accelerated(None)
+        // Request a hardware-accelerated, non-MSAA 8-bit alpha framebuffer for true per-pixel
+        // background translucency at minimal CPU/GPU cost (DWM on Windows composites framebuffer
+        // alpha directly via `with_transparent(true)` without requiring legacy `WGL_TRANSPARENT_ARB`).
+        let mut hw_alpha_template = ConfigTemplateBuilder::new()
+            .prefer_hardware_accelerated(Some(true))
             .with_alpha_size(8)
             .with_depth_size(0)
             .with_stencil_size(0);
         if !cfg!(target_os = "windows") {
-            template = template.with_transparency(true);
+            hw_alpha_template = hw_alpha_template.with_transparency(true);
         }
 
         let pick_config = |configs: Box<dyn Iterator<Item = glutin::config::Config> + '_>| {
             configs
                 .reduce(|best, cfg| {
-                    let best_has_alpha = best.alpha_size() >= 8;
-                    let cfg_has_alpha = cfg.alpha_size() >= 8;
-                    if cfg_has_alpha && !best_has_alpha {
-                        cfg
-                    } else if cfg_has_alpha == best_has_alpha
-                        && cfg.alpha_size() > best.alpha_size()
-                    {
+                    // Strongly prioritize GPU hardware acceleration over software GDI/Mesa,
+                    // then 8-bit alpha for translucency, then 0x MSAA (egui uses own AA).
+                    let score = |c: &glutin::config::Config| {
+                        (
+                            c.hardware_accelerated(),
+                            c.alpha_size() >= 8,
+                            c.num_samples() == 0,
+                            c.alpha_size(),
+                        )
+                    };
+                    if score(&cfg) > score(&best) {
                         cfg
                     } else {
                         best
@@ -128,21 +132,36 @@ impl GlState {
         let (window, gl_config) = match DisplayBuilder::new()
             .with_preference(ApiPreference::FallbackEgl)
             .with_window_attributes(Some(attrs.clone()))
-            .build(event_loop, template, pick_config)
+            .build(event_loop, hw_alpha_template, pick_config)
         {
             Ok(pair) => pair,
             Err(_) => {
-                // Graceful fallback if a driver rejects explicit alpha/transparency attributes.
-                let fallback = ConfigTemplateBuilder::new()
-                    .prefer_hardware_accelerated(None)
+                // Fallback 1: hardware-accelerated without explicit alpha/transparency filter.
+                let hw_fallback = ConfigTemplateBuilder::new()
+                    .prefer_hardware_accelerated(Some(true))
                     .with_depth_size(0)
                     .with_stencil_size(0)
                     .with_transparency(false);
-                DisplayBuilder::new()
+                match DisplayBuilder::new()
                     .with_preference(ApiPreference::FallbackEgl)
                     .with_window_attributes(Some(attrs.clone()))
-                    .build(event_loop, fallback, pick_config)
-                    .map_err(|e| format!("DisplayBuilder failed: {e}"))?
+                    .build(event_loop, hw_fallback, pick_config)
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        // Fallback 2: any available GL configuration.
+                        let any_fallback = ConfigTemplateBuilder::new()
+                            .prefer_hardware_accelerated(None)
+                            .with_depth_size(0)
+                            .with_stencil_size(0)
+                            .with_transparency(false);
+                        DisplayBuilder::new()
+                            .with_preference(ApiPreference::FallbackEgl)
+                            .with_window_attributes(Some(attrs.clone()))
+                            .build(event_loop, any_fallback, pick_config)
+                            .map_err(|e| format!("DisplayBuilder failed: {e}"))?
+                    }
+                }
             }
         };
 
@@ -667,7 +686,7 @@ impl ApplicationHandler<RunnerEvent> for RustCloudRunner {
                 }
                 event_loop.set_control_flow(ControlFlow::Wait);
             } else {
-                let target = when.max(now + Duration::from_millis(8));
+                let target = when.max(now + Duration::from_millis(16));
                 event_loop.set_control_flow(ControlFlow::WaitUntil(target));
             }
         } else {

@@ -2848,7 +2848,7 @@ impl RustCloudApp {
                                     &format!("{} — {}", track.artist, track.title),
                                     regular(12.0),
                                     TEXT_MUTED,
-                                    true,
+                                    drag_resp.hovered(),
                                 );
                             }
                         }
@@ -3527,9 +3527,17 @@ impl NativeApp for RustCloudApp {
             }
         }
 
-        // Smooth, low-CPU repaint cadence while audio is playing or buffering (~5.5 Hz).
+        // Adaptive low-CPU repaint cadence while playing/buffering (0 repaints when paused & idle).
         if self.audio_snap.is_playing || self.is_buffering || self.notice.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(180));
+            let focused = window.has_focus();
+            let interval_ms = if focused || self.is_buffering {
+                200
+            } else if self.lyrics_open {
+                280
+            } else {
+                500
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
         self.show_titlebar(ctx, window, &pal);
