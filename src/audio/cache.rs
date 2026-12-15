@@ -1,0 +1,833 @@
+use std::collections::HashMap;
+use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::api::stream::StreamSink;
+use crate::models::StreamQuality;
+
+const MIN_AUDIO_SIZE: u64 = 8192;
+const AUDIO_SNIFF_LEN: usize = 16;
+const WRITE_BUF_CAPACITY: usize = 64 * 1024;
+const READ_STALL_LIMIT: Duration = Duration::from_secs(25);
+
+const STATE_RUNNING: u8 = 0;
+const STATE_DONE: u8 = 1;
+const STATE_FAILED: u8 = 2;
+const STATE_ABORTED: u8 = 3;
+
+static WAITING_READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// True while one or more streaming readers are awaiting network bytes.
+pub fn is_stream_waiting() -> bool {
+    WAITING_READERS.load(Ordering::Acquire) > 0
+}
+
+struct WaitingGuard;
+
+impl WaitingGuard {
+    fn enter() -> Self {
+        WAITING_READERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        WAITING_READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn is_valid_audio(prefix: &[u8], total_size: u64) -> bool {
+    total_size >= MIN_AUDIO_SIZE
+        && (prefix.starts_with(b"ID3")
+            || (prefix.len() >= 2 && prefix[0] == 0xff && prefix[1] & 0xe0 == 0xe0)
+            || prefix.get(4..8) == Some(b"ftyp")
+            || prefix.starts_with(b"OggS")
+            || prefix.starts_with(b"RIFF")
+            || prefix.starts_with(b"fLaC")
+            || prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]))
+}
+
+pub fn track_filename(track_id: u64) -> String {
+    format!("track_{track_id}.audio")
+}
+
+fn is_audio_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("audio")
+}
+
+fn is_temp_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".part") || n.ends_with(".tmp"))
+}
+
+pub fn is_valid_cached_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_AUDIO_SIZE {
+        return false;
+    }
+    let mut sniff = [0u8; AUDIO_SNIFF_LEN];
+    let n = file.read(&mut sniff).unwrap_or(0);
+    is_valid_audio(&sniff[..n], meta.len())
+}
+
+fn mark_used(path: &Path) {
+    let Ok(file) = OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let _ = file.set_times(FileTimes::new().set_accessed(SystemTime::now()));
+}
+
+fn last_used(meta: &Metadata) -> SystemTime {
+    match (meta.accessed().ok(), meta.modified().ok()) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => UNIX_EPOCH,
+    }
+}
+
+/// Shared state for an in-flight streaming download so playback can start immediately
+/// from the `.part` file as bytes arrive.
+pub struct LiveDownload {
+    pub part_path: PathBuf,
+    written: AtomicU64,
+    total: AtomicU64,
+    state: AtomicU8,
+    start_offset_ms: AtomicU64,
+    resolved_duration_ms: AtomicU64,
+    complete_from_zero: AtomicBool,
+    is_preview: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl LiveDownload {
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Acquire)
+    }
+
+    pub fn start_offset_secs(&self) -> f64 {
+        self.start_offset_ms.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    pub fn set_resolved_duration(&self, secs: f64) {
+        if secs.is_finite() && secs > 0.0 {
+            let ms = (secs * 1000.0).round() as u64;
+            self.resolved_duration_ms.fetch_max(ms, Ordering::AcqRel);
+        }
+    }
+
+    pub fn resolved_duration_secs(&self) -> Option<f64> {
+        let ms = self.resolved_duration_ms.load(Ordering::Acquire);
+        (ms > 0).then_some(ms as f64 / 1000.0)
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.is_preview.load(Ordering::Acquire)
+    }
+
+    /// Switches this live download into 30-second preview mode, replacing any prior full-track duration hint.
+    pub fn set_preview_mode(&self, preview_secs: f64) {
+        self.is_preview.store(true, Ordering::Release);
+        let secs = if preview_secs.is_finite() && preview_secs > 1.0 {
+            preview_secs
+        } else {
+            30.0
+        };
+        let ms = (secs * 1000.0).round() as u64;
+        self.resolved_duration_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_stream_origin(&self, start_secs: f64, complete_from_zero: bool) {
+        let ms = if start_secs.is_finite() && start_secs > 0.0 {
+            (start_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+        self.start_offset_ms.store(ms, Ordering::Release);
+        self.complete_from_zero
+            .store(complete_from_zero, Ordering::Release);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_RUNNING
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_ABORTED
+    }
+
+    /// Aborts the download immediately so any waiting `GrowingReader` wakes up in 0 ms.
+    pub fn abort(&self) {
+        self.state.store(STATE_ABORTED, Ordering::Release);
+        self.wake();
+    }
+
+    pub fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Release);
+    }
+
+    pub fn add_written(&self, n: u64) {
+        self.written.fetch_add(n, Ordering::AcqRel);
+        self.wake();
+    }
+
+    pub fn reset(&self) {
+        self.written.store(0, Ordering::Release);
+        self.wake();
+    }
+
+    fn finish(&self, ok: bool) {
+        let cur = self.state.load(Ordering::Acquire);
+        if cur == STATE_ABORTED {
+            self.wake();
+            return;
+        }
+        self.state.store(
+            if ok { STATE_DONE } else { STATE_FAILED },
+            Ordering::Release,
+        );
+        self.wake();
+    }
+
+    fn wake(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+}
+
+pub struct LiveGuard {
+    track_id: u64,
+    pub live: Arc<LiveDownload>,
+    completed: bool,
+}
+
+impl LiveGuard {
+    pub fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.live.finish(self.completed);
+        let mut map = live_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.track_id)
+            .is_some_and(|l| Arc::ptr_eq(l, &self.live))
+        {
+            map.remove(&self.track_id);
+        }
+    }
+}
+
+fn live_registry() -> &'static Mutex<HashMap<u64, Arc<LiveDownload>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<LiveDownload>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn get_live(track_id: u64) -> Option<Arc<LiveDownload>> {
+    live_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&track_id)
+        .cloned()
+}
+
+pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
+    let live = Arc::new(LiveDownload {
+        part_path,
+        written: AtomicU64::new(0),
+        total: AtomicU64::new(0),
+        state: AtomicU8::new(STATE_RUNNING),
+        start_offset_ms: AtomicU64::new(0),
+        resolved_duration_ms: AtomicU64::new(0),
+        complete_from_zero: AtomicBool::new(true),
+        is_preview: AtomicBool::new(false),
+        lock: Mutex::new(()),
+        cv: Condvar::new(),
+    });
+    live_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(track_id, live.clone());
+    LiveGuard {
+        track_id,
+        live,
+        completed: false,
+    }
+}
+
+/// Blocking `Read + Seek` reader over a `.part` file while a background task is writing to it.
+pub struct GrowingReader {
+    file: File,
+    pos: u64,
+    live: Arc<LiveDownload>,
+}
+
+impl GrowingReader {
+    pub fn open(live: Arc<LiveDownload>) -> io::Result<Self> {
+        let file = File::open(&live.part_path)?;
+        Ok(Self { file, pos: 0, live })
+    }
+
+    fn wait_for(&self, want: u64) -> io::Result<u64> {
+        let started = Instant::now();
+        loop {
+            let have = self.live.written();
+            let state = self.live.state.load(Ordering::Acquire);
+            if state == STATE_ABORTED {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stream aborted",
+                ));
+            }
+            if have >= want {
+                return Ok(have);
+            }
+            match state {
+                STATE_DONE => return Ok(have),
+                STATE_FAILED => {
+                    return Err(io::Error::other("stream download failed"));
+                }
+                _ => {}
+            }
+            if started.elapsed() > READ_STALL_LIMIT {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
+            }
+            let _waiting = WaitingGuard::enter();
+            let guard = self.live.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .live
+                .cv
+                .wait_timeout(guard, Duration::from_millis(80))
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Read for GrowingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let have = self.wait_for(self.pos + 1)?;
+        if have <= self.pos {
+            return Ok(0);
+        }
+        let max_read = buf.len().min((have - self.pos) as usize);
+        self.file.seek(SeekFrom::Start(self.pos))?;
+        let n = self.file.read(&mut buf[..max_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for GrowingReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if self.live.is_aborted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stream aborted"));
+        }
+        let target = match to {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::Current(delta) => self.pos as i64 + delta,
+            SeekFrom::End(delta) => {
+                // Never block up to 25s waiting for u64::MAX on an unknown-length HLS stream.
+                let total = self.live.total();
+                let known = if total > 0 {
+                    total
+                } else if !self.live.is_running() {
+                    self.live.written()
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "live stream length unknown",
+                    ));
+                };
+                known as i64 + delta
+            }
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start of stream",
+            ));
+        }
+        let target_u64 = target as u64;
+        if self.live.is_running() && target_u64 > self.live.written().saturating_add(64 * 1024) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "seek target beyond buffered prefix",
+            ));
+        }
+        self.pos = target_u64;
+        Ok(self.pos)
+    }
+}
+
+/// Streams HTTP audio chunks straight into a 64 KB `BufWriter` on disk and notifies
+/// `LiveDownload`, avoiding whole-file RAM buffers.
+pub struct DiskStreamSink {
+    part_path: PathBuf,
+    writer: Mutex<Option<BufWriter<File>>>,
+    live: Arc<LiveDownload>,
+    written_bytes: AtomicU64,
+    sniff: Mutex<Vec<u8>>,
+}
+
+impl DiskStreamSink {
+    pub fn create(part_path: PathBuf, live: Arc<LiveDownload>) -> Result<Self, String> {
+        if let Some(parent) = part_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create cache dir: {e}"))?;
+        }
+        let file = File::create(&part_path)
+            .map_err(|e| format!("Failed to create part file: {e}"))?;
+        Ok(Self {
+            part_path,
+            writer: Mutex::new(Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file))),
+            live,
+            written_bytes: AtomicU64::new(0),
+            sniff: Mutex::new(Vec::with_capacity(AUDIO_SNIFF_LEN)),
+        })
+    }
+
+    pub fn finalize_to(&self, final_path: &Path) -> Result<(), String> {
+        {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut w) = guard.take() {
+                w.flush()
+                    .map_err(|e| format!("Flush before finalize failed: {e}"))?;
+            }
+        }
+        if self.live.is_aborted() {
+            let _ = fs::remove_file(&self.part_path);
+            return Err("Stream aborted before finalize".to_string());
+        }
+        let size = self.written_bytes.load(Ordering::Acquire);
+        let sniff = self.sniff.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_valid_audio(&sniff, size) {
+            let _ = fs::remove_file(&self.part_path);
+            return Err("Downloaded payload is not valid audio".to_string());
+        }
+        drop(sniff);
+
+        if is_valid_cached_file(final_path) {
+            let _ = fs::remove_file(&self.part_path);
+            return Ok(());
+        }
+        if fs::rename(&self.part_path, final_path).is_err() {
+            // If an active GrowingReader on Windows still holds part_path open, copy instead.
+            fs::copy(&self.part_path, final_path)
+                .map_err(|e| format!("Failed to commit cached track: {e}"))?;
+            let _ = fs::remove_file(&self.part_path);
+        }
+        mark_used(final_path);
+        Ok(())
+    }
+}
+
+impl StreamSink for DiskStreamSink {
+    fn on_start(&self, total_bytes: u64) {
+        self.live.set_total(total_bytes);
+    }
+
+    fn on_stream_origin(&self, start_secs: f64, complete_from_zero: bool) {
+        self.live.set_stream_origin(start_secs, complete_from_zero);
+    }
+
+    fn on_resolved_duration(&self, duration_secs: f64) {
+        self.live.set_resolved_duration(duration_secs);
+    }
+
+    fn on_preview_mode(&self, duration_secs: f64) {
+        self.live.set_preview_mode(duration_secs);
+    }
+
+    fn on_reset(&self) {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(file) = File::create(&self.part_path) {
+            *guard = Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file));
+        }
+        self.written_bytes.store(0, Ordering::Release);
+        self.sniff.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.live.reset();
+    }
+
+    fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.live.is_aborted() {
+            return Err("Stream aborted".to_string());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut sniff = self.sniff.lock().unwrap_or_else(|e| e.into_inner());
+            if sniff.len() < AUDIO_SNIFF_LEN {
+                let take = (AUDIO_SNIFF_LEN - sniff.len()).min(bytes.len());
+                sniff.extend_from_slice(&bytes[..take]);
+            }
+        }
+        {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = guard
+                .as_mut()
+                .ok_or_else(|| "Stream writer already closed".to_string())?;
+            writer
+                .write_all(bytes)
+                .map_err(|e| format!("Disk cache write failed: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Disk cache flush failed: {e}"))?;
+        }
+        self.written_bytes
+            .fetch_add(bytes.len() as u64, Ordering::AcqRel);
+        self.live.add_written(bytes.len() as u64);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct AudioCache {
+    pub dir: PathBuf,
+}
+
+impl AudioCache {
+    pub fn new(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        let cache = Self { dir };
+        cache.sweep_temp_files();
+        cache
+    }
+
+    pub fn track_path(&self, track_id: u64) -> PathBuf {
+        self.dir.join(track_filename(track_id))
+    }
+
+    pub fn part_path(&self, track_id: u64, generation: u64) -> PathBuf {
+        self.dir.join(format!("track_{track_id}.{generation}.part"))
+    }
+
+    pub fn seek_part_path(&self, track_id: u64, generation: u64) -> PathBuf {
+        self.dir
+            .join(format!("track_{track_id}.seek.{generation}.part"))
+    }
+
+    pub fn quality_path(&self, track_id: u64) -> PathBuf {
+        self.dir.join(format!("track_{track_id}.q"))
+    }
+
+    pub fn write_quality(&self, track_id: u64, quality: StreamQuality) {
+        let label = match quality {
+            StreamQuality::Hq256 => "hq256",
+            StreamQuality::Hq160 => "hq160",
+            StreamQuality::SqMp3 => "mp3",
+            StreamQuality::SqOpus => "opus",
+            StreamQuality::Standard => "sq",
+            StreamQuality::Preview => "preview",
+        };
+        let _ = fs::write(self.quality_path(track_id), label);
+    }
+
+    pub fn read_quality(&self, track_id: u64) -> StreamQuality {
+        match fs::read_to_string(self.quality_path(track_id))
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("hq256") => StreamQuality::Hq256,
+            Some("hq160") => StreamQuality::Hq160,
+            Some("mp3") => StreamQuality::SqMp3,
+            Some("opus") => StreamQuality::SqOpus,
+            _ => StreamQuality::Standard,
+        }
+    }
+
+    pub fn resolve_valid_cached(&self, track_id: u64) -> Option<PathBuf> {
+        let path = self.track_path(track_id);
+        if path.exists() {
+            if is_valid_cached_file(&path) {
+                mark_used(&path);
+                return Some(path);
+            }
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(self.quality_path(track_id));
+        }
+        None
+    }
+
+    pub fn sweep_temp_files(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) && is_temp_file(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Enforces a strict disk LRU ceiling in megabytes, never deleting the protected track.
+    /// Returns the number of cached audio files removed.
+    pub fn enforce_limit(&self, limit_mb: u64, protected_track_id: Option<u64>) -> usize {
+        if limit_mb == 0 {
+            return 0;
+        }
+        let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+        let protected_name = protected_track_id.map(track_filename);
+
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+
+        let mut total = 0u64;
+        let mut candidates: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || !is_audio_file(&path) {
+                continue;
+            }
+            let size = meta.len();
+            total = total.saturating_add(size);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if protected_name.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            candidates.push((path, size, last_used(&meta)));
+        }
+
+        if total <= limit_bytes {
+            return 0;
+        }
+
+        let mut removed = 0usize;
+        candidates.sort_by_key(|item| item.2);
+        for (path, size, _) in candidates {
+            if total <= limit_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                total = total.saturating_sub(size);
+                let sidecar = path.with_extension("q");
+                let _ = fs::remove_file(sidecar);
+            }
+        }
+        removed
+    }
+
+    /// Returns `(total_bytes, cached_track_count)` for cached `.audio` files on disk.
+    pub fn stats(&self) -> (u64, usize) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return (0, 0);
+        };
+        let mut total_bytes = 0u64;
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() && is_audio_file(&path) {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                count += 1;
+            }
+        }
+        (total_bytes, count)
+    }
+
+    /// Removes all cached audio files except an optional currently playing track.
+    pub fn clear(&self, protected_track_id: Option<u64>) -> Result<usize, String> {
+        let protected_name = protected_track_id.map(track_filename);
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|e| format!("Failed to read cache directory: {e}"))?;
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if protected_name.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            if is_audio_file(&path) {
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    let _ = fs::remove_file(path.with_extension("q"));
+                }
+            } else if is_temp_file(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    // Serialize GrowingReader tests because `WAITING_READERS` is process-wide global state.
+    static WAITING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "motly_audio_cache_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn growing_reader_streams_concurrent_writes_and_seeks() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("growing");
+        let part = dir.join("stream.part");
+        let guard = register_live(42, part.clone());
+        let sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
+
+        let mut payload = vec![0u8; 16_384];
+        payload[..4].copy_from_slice(b"OggS");
+        for (i, b) in payload[4..].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+
+        let half = payload.len() / 2;
+        sink.on_start(payload.len() as u64);
+        sink.on_chunk(&payload[..half]).unwrap();
+
+        let mut reader = GrowingReader::open(guard.live.clone()).unwrap();
+        let mut head = vec![0u8; 4];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"OggS");
+
+        // Write remaining bytes from another thread while reader reads to EOF.
+        let rest = payload[half..].to_vec();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            sink.on_chunk(&rest).unwrap();
+            guard.complete();
+        });
+
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(tail.len(), payload.len() - 4);
+        assert_eq!(&tail[..], &payload[4..]);
+
+        // Verify seek back to start works cleanly.
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"OggS");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_lru_limit_preserving_protected_track() {
+        let dir = temp_dir("lru");
+        let cache = AudioCache::new(dir.clone());
+
+        let mut blob = vec![0u8; 700 * 1024];
+        blob[..4].copy_from_slice(b"ID3\x04");
+
+        let p_evict = cache.track_path(101);
+        let p_keep = cache.track_path(202);
+        fs::write(&p_evict, &blob).unwrap();
+        fs::write(&p_keep, &blob).unwrap();
+        cache.write_quality(101, StreamQuality::SqMp3);
+        cache.write_quality(202, StreamQuality::Hq256);
+
+        let removed = cache.enforce_limit(1, Some(202));
+        assert_eq!(removed, 1);
+        assert_eq!(cache.enforce_limit(0, Some(202)), 0);
+
+        assert!(p_keep.exists(), "protected track must not be evicted");
+        assert_eq!(cache.read_quality(202), StreamQuality::Hq256);
+        assert!(!p_evict.exists(), "unprotected older track must be evicted");
+        assert!(
+            !cache.quality_path(101).exists(),
+            "evicted track quality sidecar must be removed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growing_reader_seek_beyond_buffered_fails_fast_without_blocking() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("fastfail");
+        let part = dir.join("live.part");
+        let guard = register_live(99, part.clone());
+        let sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
+        sink.on_chunk(b"ftypiso5").unwrap();
+
+        let mut reader = GrowingReader::open(guard.live.clone()).unwrap();
+        let t0 = Instant::now();
+        // Both SeekFrom::End with unknown total and seeking far ahead must fail immediately (<50ms).
+        let end_err = reader.seek(SeekFrom::End(-8)).unwrap_err();
+        assert_eq!(end_err.kind(), io::ErrorKind::Unsupported);
+        let far_err = reader.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap_err();
+        assert_eq!(far_err.kind(), io::ErrorKind::WouldBlock);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        drop(guard);
+        assert!(!is_stream_waiting(), "RAII waiting guard must clear on exit");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_download_abort_wakes_reader_immediately() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("abort");
+        let part = dir.join("abort.part");
+        let guard = register_live(100, part.clone());
+        let _sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
+
+        let live_bg = guard.live.clone();
+        let handle = std::thread::spawn(move || {
+            let mut reader = GrowingReader::open(live_bg).unwrap();
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        let t0 = Instant::now();
+        guard.live.abort();
+        let res = handle.join().unwrap();
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        drop(guard);
+        assert!(!is_stream_waiting(), "RAII waiting guard must clear on exit");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,7 @@
+/target
+config.json
+playlists.json
+crash.log
+cache/
+*.pdb
+*.tmp.*
