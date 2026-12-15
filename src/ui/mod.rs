@@ -2842,13 +2842,12 @@ impl RustCloudApp {
                                     pos2(ui.cursor().left(), rect.top()),
                                     vec2((avail_w - 12.0).max(0.0), rect.height()),
                                 );
-                                widgets::paint_marquee_text(
+                                widgets::paint_clipped_text(
                                     ui,
                                     clip,
                                     &format!("{} — {}", track.artist, track.title),
                                     regular(12.0),
                                     TEXT_MUTED,
-                                    drag_resp.hovered(),
                                 );
                             }
                         }

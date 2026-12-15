@@ -61,59 +61,19 @@ fn pointer_on_this_layer(ui: &Ui, rect: Rect) -> bool {
     }
 }
 
-/// Paints single-line text inside `clip`; when `animate` is true and the text exceeds
-/// `clip.width()`, glides smoothly back and forth (ping-pong) with calm pauses at both ends.
-pub fn paint_marquee_text(
-    ui: &Ui,
-    clip: Rect,
-    text: &str,
-    font: FontId,
-    color: Color32,
-    animate: bool,
-) {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let text_w = galley.size().x;
-    let clip_w = clip.width().max(1.0);
+/// Paints static single-line text inside `clip` with clean ellipsis truncation (`…`).
+/// Zero repaint timers, zero looping animation overhead.
+pub fn paint_clipped_text(ui: &Ui, clip: Rect, text: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap.max_width = clip.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
     let y = clip.center().y - galley.size().y * 0.5;
-
-    let mut offset_x = 0.0_f32;
-    let window_focused = ui.ctx().input(|i| i.focused);
-    if animate && window_focused && text_w > clip_w + 2.0 {
-        let overflow = text_w - clip_w + 8.0;
-        let hold_s = 2.2_f64;
-        let travel_s = (f64::from(overflow) / 30.0).clamp(1.6, 8.5);
-        let cycle_s = 2.0 * (hold_s + travel_s);
-        let now = ui.input(|i| i.time);
-        let phase = now % cycle_s;
-
-        let frac = if phase < hold_s {
-            0.0_f64
-        } else if phase < hold_s + travel_s {
-            let u = (phase - hold_s) / travel_s;
-            0.5 - 0.5 * (std::f64::consts::PI * u).cos()
-        } else if phase < 2.0 * hold_s + travel_s {
-            1.0_f64
-        } else {
-            let u = (phase - (2.0 * hold_s + travel_s)) / travel_s;
-            0.5 + 0.5 * (std::f64::consts::PI * u).cos()
-        };
-
-        offset_x = (overflow as f64 * frac) as f32;
-
-        // Low-CPU 20fps while gliding, 4Hz while resting at either end; 0fps when unfocused.
-        let in_motion = (phase >= hold_s && phase < hold_s + travel_s)
-            || (phase >= 2.0 * hold_s + travel_s);
-        let delay = if in_motion {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(250)
-        };
-        ui.ctx().request_repaint_after(delay);
-    }
-
     ui.painter()
         .with_clip_rect(clip)
-        .galley(pos2(clip.left() - offset_x, y), galley, color);
+        .galley(pos2(clip.left(), y), galley, color);
 }
 
 /// Renders a crisp square cover with nested 2px micro-radius and quiet 1px hairline border.
@@ -794,14 +754,7 @@ pub fn track_row_with_meta(
     );
 
     let title_color = if is_current { pal.accent } else { TEXT_PRIMARY };
-    paint_marquee_text(
-        ui,
-        title_clip,
-        &track.title,
-        semibold(13.0),
-        title_color,
-        (is_current && is_playing) || hovered,
-    );
+    paint_clipped_text(ui, title_clip, &track.title, semibold(13.0), title_color);
 
     let sub_clip = if meta.is_repost {
         let rp_col = mix_color(TEXT_SECONDARY, pal.accent, 0.45);

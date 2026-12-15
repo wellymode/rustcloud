@@ -11,7 +11,7 @@ use crate::ui::theme::{
     contrast_ink_on, format_duration_secs, mix_color, mono, regular, semibold, Palette, HQ_GREEN,
     PREVIEW_AMBER, RADIUS_CTRL, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::widgets::{ghost_icon_btn, mono_tag, paint_marquee_text, paint_square_cover};
+use crate::ui::widgets::{ghost_icon_btn, mono_tag, paint_clipped_text, paint_square_cover};
 
 pub const PLAYER_BAR_HEIGHT: f32 = 88.0;
 const BAR_PAD: f32 = 16.0;
@@ -121,7 +121,7 @@ pub fn show_player_bar(
                 0.0
             };
             let text_w = (left_rect.right() - ui.cursor().left() - btns_reserve - 4.0).max(40.0);
-            let (txt_rect, txt_resp) = ui.allocate_exact_size(vec2(text_w, 40.0), Sense::hover());
+            let (txt_rect, _) = ui.allocate_exact_size(vec2(text_w, 40.0), Sense::hover());
 
             if let Some(track) = current_track {
                 let t_clip = Rect::from_min_size(
@@ -132,15 +132,7 @@ pub fn show_player_bar(
                     pos2(txt_rect.left(), txt_rect.center().y + 1.0),
                     vec2(text_w, 18.0),
                 );
-                let animate_marquee = is_playing || txt_resp.hovered();
-                paint_marquee_text(
-                    ui,
-                    t_clip,
-                    &track.title,
-                    semibold(13.0),
-                    TEXT_PRIMARY,
-                    animate_marquee,
-                );
+                paint_clipped_text(ui, t_clip, &track.title, semibold(13.0), TEXT_PRIMARY);
 
                 let mut artist_hovered = false;
                 if let Some(aid) = track.artist_id {
@@ -154,7 +146,7 @@ pub fn show_player_bar(
                         act.open_artist = Some(aid);
                     }
                 }
-                paint_marquee_text(
+                paint_clipped_text(
                     ui,
                     a_clip,
                     &track.artist,
@@ -164,7 +156,6 @@ pub fn show_player_bar(
                     } else {
                         TEXT_SECONDARY
                     },
-                    animate_marquee || artist_hovered,
                 );
                 if artist_hovered {
                     let g = ui
@@ -228,22 +219,8 @@ pub fn show_player_bar(
                     pos2(txt_rect.left(), txt_rect.center().y + 1.0),
                     vec2(text_w, 18.0),
                 );
-                paint_marquee_text(
-                    ui,
-                    t_clip,
-                    &pending.title,
-                    semibold(13.0),
-                    TEXT_SECONDARY,
-                    false,
-                );
-                paint_marquee_text(
-                    ui,
-                    a_clip,
-                    "Loading...",
-                    regular(12.0),
-                    TEXT_MUTED,
-                    false,
-                );
+                paint_clipped_text(ui, t_clip, &pending.title, semibold(13.0), TEXT_SECONDARY);
+                paint_clipped_text(ui, a_clip, "Loading...", regular(12.0), TEXT_MUTED);
             } else {
                 let g = ui
                     .painter()
