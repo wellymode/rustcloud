@@ -5,7 +5,7 @@ These rules are mandatory for every AI agent and contributor working on **RustCl
 ## 1. Git & GitHub Workflow (Mandatory Push)
 
 - **Always commit and push to GitHub (`origin`)** at the end of every completed task after all checks and tests pass.
-- Repository: private GitHub repository `rustcloud` (`origin`, default branch `main`).
+- Repository: public GitHub repository `wellymode/rustcloud` (`origin`, default branch `main`).
 - Never leave completed, verified work uncommitted or unpushed unless the user explicitly instructs otherwise.
 - Before committing, always inspect `git status` and `git diff --stat`:
   - **Never commit** `config.json`, `playlists.json`, `history.json`, `crash.log`, `cache/`, `target/`, OAuth tokens, cookies, or temporary files (`*.tmp.*`, `*.pdb`).

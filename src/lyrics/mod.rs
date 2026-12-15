@@ -8,7 +8,11 @@ use serde::Deserialize;
 use crate::models::{LyricLine, LyricsData};
 
 const LRCLIB_BASE: &str = "https://lrclib.net/api";
-const LRCLIB_USER_AGENT: &str = "RustCloud/0.1.0 (https://github.com/rustcloud)";
+const LRCLIB_USER_AGENT: &str = concat!(
+    "RustCloud/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/wellymode/rustcloud)"
+);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

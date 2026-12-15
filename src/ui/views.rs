@@ -2514,7 +2514,7 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
 }
 
 pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
-    section_header(ui, "Settings", "v0.1", pal);
+    section_header(ui, "Settings", &format!("v{APP_VERSION}"), pal);
 
     let panel_w = ui.available_width();
     let content_w = (panel_w - 48.0).clamp(320.0, 680.0);
