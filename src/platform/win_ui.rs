@@ -18,14 +18,28 @@ pub fn is_translucent_opacity(window_opacity: f32) -> bool {
         && window_opacity.clamp(crate::config::MIN_WINDOW_OPACITY, 1.0) < 0.995
 }
 
-/// Resolves the desired compositor backdrop mode from opacity and blur preference.
-pub fn resolve_backdrop_mode(window_opacity: f32, backdrop_blur: bool) -> WindowBackdropMode {
+/// Resolves the actual compositor backdrop mode, gracefully falling back to
+/// `TransparentOnly` when the OS has transparency effects disabled (preventing Windows DWM
+/// from replacing the translucent background with a flat opaque gray slab).
+pub fn resolve_effective_backdrop_mode(
+    window_opacity: f32,
+    backdrop_blur: bool,
+    system_transparency_enabled: bool,
+) -> WindowBackdropMode {
     if !is_translucent_opacity(window_opacity) {
         WindowBackdropMode::Opaque
-    } else if backdrop_blur {
+    } else if backdrop_blur && system_transparency_enabled {
         WindowBackdropMode::FrostedBlur
     } else {
         WindowBackdropMode::TransparentOnly
+    }
+}
+
+/// Opens the OS settings page where system transparency effects can be toggled.
+pub fn open_system_transparency_settings() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = webbrowser::open("ms-settings:personalization-colors");
     }
 }
 
@@ -35,14 +49,15 @@ mod win {
     use std::mem::size_of;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-        DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+        DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_BB_BLURREGION,
+        DWM_BB_ENABLE, DWM_BLURBEHIND,
     };
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetForegroundWindow, SetWindowPos, ShowWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -55,10 +70,12 @@ mod win {
     const ACCENT_DISABLED: u32 = 0;
     const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+    const ACCENT_FLAG_ALLOW_TINT: u32 = 2;
 
-    /// Minimal 1/255 alpha tint (ABGR) so Windows 10 activates Acrylic blur while letting
+    /// Minimal 1/255 alpha tint (ABGR: A=0x01, B=0x0B, G=0x09, R=0x09) so Windows activates
+    /// hardware-accelerated Acrylic frosted glass with zero milky gray luminosity wash, letting
     /// RustCloud's own layered `Palette` control the exact darkness and cover-art tint.
-    const WIN10_ACRYLIC_MIN_TINT_ABGR: u32 = 0x0109_090B;
+    const ACRYLIC_MIN_DARK_TINT_ABGR: u32 = 0x010B_0909;
 
     #[repr(C)]
     struct AccentPolicy {
@@ -77,6 +94,36 @@ mod win {
 
     type SetWindowCompositionAttributeFn =
         unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+    /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`.
+    ///
+    /// When `0`, Windows DWM disables all compositor blur and replaces `DWMSBT_TRANSIENTWINDOW`
+    /// and `ACCENT_ENABLE_ACRYLICBLURBEHIND` with solid opaque fallback rectangles.
+    pub fn is_system_transparency_enabled() -> bool {
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let value_name: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+        let mut dword: u32 = 1;
+        let mut size: u32 = size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut dword as *mut u32).cast::<c_void>(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            dword != 0
+        } else {
+            // If key/value is absent, Windows defaults to transparency enabled.
+            true
+        }
+    }
 
     unsafe fn set_composition_accent(
         hwnd: HWND,
@@ -151,12 +198,13 @@ mod win {
     /// Applies one of the 3 clean DWM window backdrop states (`Opaque`, `TransparentOnly`,
     /// or `FrostedBlur`).
     ///
-    /// - `FrostedBlur` on Windows 11 (22H2+, Build 22621+): uses official
-    ///   `DWMWA_SYSTEMBACKDROP_TYPE` (`DWMSBT_TRANSIENTWINDOW` Desktop Acrylic) with
-    ///   `DwmExtendFrameIntoClientArea(-1)` for smooth hardware-accelerated frosted glass.
-    /// - `FrostedBlur` on Windows 10 / earlier Windows 11: falls back to
-    ///   `SetWindowCompositionAttribute` (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, then
-    ///   `ACCENT_ENABLE_BLURBEHIND`).
+    /// - `FrostedBlur`: uses `SetWindowCompositionAttribute` (`ACCENT_ENABLE_ACRYLICBLURBEHIND`
+    ///   with a 1/255 dark obsidian tint, falling back to `ACCENT_ENABLE_BLURBEHIND`) paired with
+    ///   `DwmEnableBlurBehindWindow` empty-region alpha compositing. Unlike Win11's
+    ///   `DWMSBT_TRANSIENTWINDOW`, this renders genuine dark frosted glass behind WGL OpenGL
+    ///   windows without milky gray luminosity wash and stays blurred even when unfocused.
+    ///   Callers should resolve via `resolve_effective_backdrop_mode` so `EnableTransparency = 0`
+    ///   cleanly uses `TransparentOnly` instead of a flat opaque fallback.
     /// - `TransparentOnly`: disables blur/backdrop while preserving per-pixel framebuffer alpha.
     /// - `Opaque`: disables all backdrop blur and extended glass margins.
     pub fn set_window_backdrop_mode(hwnd: isize, mode: WindowBackdropMode) {
@@ -174,69 +222,38 @@ mod win {
                 cyBottomHeight: 0,
             };
 
+            // Never use Win11 DWMSBT_TRANSIENTWINDOW: it overlays a milky gray luminosity layer
+            // and collapses to solid opaque gray whenever unfocused or when EnableTransparency=0.
+            let no_system_backdrop = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&no_system_backdrop as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
+
             match mode {
                 WindowBackdropMode::FrostedBlur => {
-                    // Clear winit's legacy empty-region DwmEnableBlurBehindWindow before applying
-                    // Windows 11 system backdrop so DWM does not receive conflicting instructions.
-                    set_legacy_transparent_region(h, false);
-                    let full_glass = MARGINS {
-                        cxLeftWidth: -1,
-                        cxRightWidth: -1,
-                        cyTopHeight: -1,
-                        cyBottomHeight: -1,
-                    };
-                    let _ = DwmExtendFrameIntoClientArea(h, &full_glass);
-
-                    let backdrop = DWMSBT_TRANSIENTWINDOW;
-                    let hr = DwmSetWindowAttribute(
+                    // Keep winit's empty-region DwmEnableBlurBehindWindow active so WGL 8-bit
+                    // framebuffer alpha composites cleanly over the Acrylic blur surface.
+                    set_legacy_transparent_region(h, true);
+                    if !set_composition_accent(
                         h,
-                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                        (&backdrop as *const i32).cast::<c_void>(),
-                        size_of::<i32>() as u32,
-                    );
-
-                    if hr < 0 {
-                        // Fallback for Windows 10 / Windows 11 < 22621.
-                        let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
-                        set_legacy_transparent_region(h, true);
-                        if !set_composition_accent(
-                            h,
-                            ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                            0,
-                            WIN10_ACRYLIC_MIN_TINT_ABGR,
-                        ) {
-                            let _ = set_composition_accent(h, ACCENT_ENABLE_BLURBEHIND, 0, 0);
-                        }
+                        ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                        ACCENT_FLAG_ALLOW_TINT,
+                        ACRYLIC_MIN_DARK_TINT_ABGR,
+                    ) {
+                        let _ = set_composition_accent(h, ACCENT_ENABLE_BLURBEHIND, 0, 0);
                     }
                 }
                 WindowBackdropMode::TransparentOnly => {
-                    let backdrop = DWMSBT_NONE;
-                    let hr = DwmSetWindowAttribute(
-                        h,
-                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                        (&backdrop as *const i32).cast::<c_void>(),
-                        size_of::<i32>() as u32,
-                    );
-                    let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
-                    if hr < 0 {
-                        let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
-                    }
-                    // Restore empty-region blur-behind so WGL framebuffer alpha composites cleanly.
+                    let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
                     set_legacy_transparent_region(h, true);
                 }
                 WindowBackdropMode::Opaque => {
-                    let backdrop = DWMSBT_NONE;
-                    let hr = DwmSetWindowAttribute(
-                        h,
-                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                        (&backdrop as *const i32).cast::<c_void>(),
-                        size_of::<i32>() as u32,
-                    );
-                    let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
+                    let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
                     set_legacy_transparent_region(h, false);
-                    if hr < 0 {
-                        let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
-                    }
                 }
             }
 
@@ -267,15 +284,24 @@ mod win {
 mod stub {
     use super::WindowBackdropMode;
 
+    pub fn is_system_transparency_enabled() -> bool {
+        true
+    }
     pub fn apply_dark_mode_chrome(_hwnd: isize) {}
     pub fn set_window_backdrop_mode(_hwnd: isize, _mode: WindowBackdropMode) {}
     pub fn restore_and_focus_hwnd(_hwnd: isize) {}
 }
 
 #[cfg(not(target_os = "windows"))]
-pub use stub::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_mode};
+pub use stub::{
+    apply_dark_mode_chrome, is_system_transparency_enabled, restore_and_focus_hwnd,
+    set_window_backdrop_mode,
+};
 #[cfg(target_os = "windows")]
-pub use win::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_mode};
+pub use win::{
+    apply_dark_mode_chrome, is_system_transparency_enabled, restore_and_focus_hwnd,
+    set_window_backdrop_mode,
+};
 
 #[cfg(test)]
 mod tests {
@@ -283,27 +309,49 @@ mod tests {
 
     #[test]
     fn backdrop_mode_resolves_opaque_transparent_and_frosted_blur() {
-        assert_eq!(resolve_backdrop_mode(1.0, true), WindowBackdropMode::Opaque);
-        assert_eq!(resolve_backdrop_mode(1.0, false), WindowBackdropMode::Opaque);
         assert_eq!(
-            resolve_backdrop_mode(0.995, true),
+            resolve_effective_backdrop_mode(1.0, true, true),
             WindowBackdropMode::Opaque
         );
         assert_eq!(
-            resolve_backdrop_mode(f32::NAN, true),
+            resolve_effective_backdrop_mode(1.0, false, true),
             WindowBackdropMode::Opaque
         );
         assert_eq!(
-            resolve_backdrop_mode(0.75, true),
+            resolve_effective_backdrop_mode(0.995, true, true),
+            WindowBackdropMode::Opaque
+        );
+        assert_eq!(
+            resolve_effective_backdrop_mode(f32::NAN, true, true),
+            WindowBackdropMode::Opaque
+        );
+        assert_eq!(
+            resolve_effective_backdrop_mode(0.75, true, true),
             WindowBackdropMode::FrostedBlur
         );
         assert_eq!(
-            resolve_backdrop_mode(0.75, false),
+            resolve_effective_backdrop_mode(0.75, false, true),
             WindowBackdropMode::TransparentOnly
         );
         assert_eq!(
-            resolve_backdrop_mode(crate::config::MIN_WINDOW_OPACITY, true),
+            resolve_effective_backdrop_mode(crate::config::MIN_WINDOW_OPACITY, true, true),
             WindowBackdropMode::FrostedBlur
+        );
+    }
+
+    #[test]
+    fn disabled_os_transparency_falls_back_to_transparent_only() {
+        assert_eq!(
+            resolve_effective_backdrop_mode(0.65, true, false),
+            WindowBackdropMode::TransparentOnly
+        );
+        assert_eq!(
+            resolve_effective_backdrop_mode(0.65, true, true),
+            WindowBackdropMode::FrostedBlur
+        );
+        assert_eq!(
+            resolve_effective_backdrop_mode(1.0, true, false),
+            WindowBackdropMode::Opaque
         );
     }
 

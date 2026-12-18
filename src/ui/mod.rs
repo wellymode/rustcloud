@@ -44,8 +44,8 @@ use crate::models::{
     StreamQuality, Track, User, UserProfile,
 };
 use crate::platform::{
-    apply_dark_mode_chrome, resolve_backdrop_mode, set_window_backdrop_mode, NativeApp,
-    TrayAction, TrayController, WindowBackdropMode,
+    apply_dark_mode_chrome, is_system_transparency_enabled, resolve_effective_backdrop_mode,
+    set_window_backdrop_mode, NativeApp, TrayAction, TrayController, WindowBackdropMode,
 };
 use crate::playlists::{
     load_local_playlists, move_track, remove_track_at, resolve_local_playlists_path,
@@ -232,6 +232,7 @@ pub struct RustCloudApp {
     last_applied_palette: Palette,
     window_hwnd: Option<isize>,
     backdrop_mode: WindowBackdropMode,
+    pub system_transparency_enabled: bool,
     last_winit_blur: bool,
 }
 
@@ -303,7 +304,12 @@ impl RustCloudApp {
         );
 
         let hwnd = extract_hwnd(window);
-        let backdrop_mode = resolve_backdrop_mode(cfg.window_opacity, cfg.backdrop_blur);
+        let system_transparency_enabled = is_system_transparency_enabled();
+        let backdrop_mode = resolve_effective_backdrop_mode(
+            cfg.window_opacity,
+            cfg.backdrop_blur,
+            system_transparency_enabled,
+        );
         if let Some(h) = hwnd {
             if backdrop_mode != WindowBackdropMode::Opaque {
                 set_window_backdrop_mode(h, backdrop_mode);
@@ -312,6 +318,7 @@ impl RustCloudApp {
             }
         }
         let winit_blur = backdrop_mode == WindowBackdropMode::FrostedBlur;
+        #[cfg(not(target_os = "windows"))]
         window.set_blur(winit_blur);
         let hwnd_ptr = hwnd.map(|h| h as *mut std::ffi::c_void);
         let media = MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
@@ -490,6 +497,7 @@ impl RustCloudApp {
             last_applied_palette: init_palette,
             window_hwnd: hwnd,
             backdrop_mode,
+            system_transparency_enabled,
             last_winit_blur: winit_blur,
         };
 
@@ -519,7 +527,12 @@ impl RustCloudApp {
     }
 
     fn sync_backdrop_mode(&mut self) {
-        let next_mode = resolve_backdrop_mode(self.cfg.window_opacity, self.cfg.backdrop_blur);
+        self.system_transparency_enabled = is_system_transparency_enabled();
+        let next_mode = resolve_effective_backdrop_mode(
+            self.cfg.window_opacity,
+            self.cfg.backdrop_blur,
+            self.system_transparency_enabled,
+        );
         if next_mode != self.backdrop_mode {
             self.backdrop_mode = next_mode;
             if let Some(hwnd) = self.window_hwnd {
@@ -4041,6 +4054,7 @@ impl NativeApp for RustCloudApp {
 
         let want_winit_blur = self.backdrop_mode == WindowBackdropMode::FrostedBlur;
         if self.last_winit_blur != want_winit_blur {
+            #[cfg(not(target_os = "windows"))]
             window.set_blur(want_winit_blur);
             self.last_winit_blur = want_winit_blur;
         }
@@ -4126,11 +4140,21 @@ impl NativeApp for RustCloudApp {
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
+        self.system_transparency_enabled = is_system_transparency_enabled();
+        self.backdrop_mode = resolve_effective_backdrop_mode(
+            self.cfg.window_opacity,
+            self.cfg.backdrop_blur,
+            self.system_transparency_enabled,
+        );
         if let Some(hwnd) = self.window_hwnd {
             if self.backdrop_mode != WindowBackdropMode::Opaque {
                 set_window_backdrop_mode(hwnd, self.backdrop_mode);
             }
         }
+    }
+
+    fn on_focus_gained(&mut self) {
+        self.sync_backdrop_mode();
     }
 
     fn on_exit(&mut self) {

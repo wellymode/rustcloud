@@ -53,6 +53,7 @@ pub trait NativeApp {
     fn explicit_quit_requested(&self) -> bool;
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, window: &Window);
     fn on_restore_from_tray(&mut self);
+    fn on_focus_gained(&mut self) {}
     fn on_exit(&mut self);
 }
 
@@ -642,6 +643,10 @@ impl ApplicationHandler<RunnerEvent> for RustCloudRunner {
 
         if let WindowEvent::Resized(size) = &event {
             st.gl_state.resize(*size);
+        }
+
+        if matches!(event, WindowEvent::Focused(true)) {
+            st.app.on_focus_gained();
         }
 
         if matches!(event, WindowEvent::RedrawRequested) {

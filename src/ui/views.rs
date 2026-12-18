@@ -2608,14 +2608,20 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
 
                         card_divider(ui, pal);
 
+                        let os_blur_disabled =
+                            app.cfg.backdrop_blur && !app.system_transparency_enabled;
                         let blur_sub = if !app.cfg.backdrop_blur {
                             "Plain transparent background without blur"
                         } else if app.cfg.window_opacity >= 0.995 {
                             "Blurs background once window opacity is below 100%"
+                        } else if os_blur_disabled {
+                            "Windows Transparency effects are off — plain transparency"
                         } else {
-                            "Native frosted-glass blur active behind window"
+                            "Frosted-glass acrylic blur active behind window"
                         };
-                        setting_row(ui, "Backdrop blur", Some(blur_sub), 112.0, |ui| {
+                        let blur_ctrl_w = if os_blur_disabled { 244.0 } else { 112.0 };
+                        setting_row(ui, "Backdrop blur", Some(blur_sub), blur_ctrl_w, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let sel = usize::from(app.cfg.backdrop_blur);
                             if let Some(next) = segmented_option(
                                 ui,
@@ -2625,6 +2631,15 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                 pal,
                             ) {
                                 app.set_backdrop_blur(next == 1);
+                            }
+                            if os_blur_disabled
+                                && ui_button(ui, "Windows settings", false, false, 30.0, pal)
+                                    .on_hover_text(
+                                        "Enable Transparency effects in Windows Personalization → Colors",
+                                    )
+                                    .clicked()
+                            {
+                                crate::platform::open_system_transparency_settings();
                             }
                         });
                     });
