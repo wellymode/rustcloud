@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub theme_mode: ThemeMode,
     #[serde(default = "default_one")]
     pub window_opacity: f32,
+    #[serde(default = "default_true")]
+    pub backdrop_blur: bool,
     #[serde(default)]
     pub eq_enabled: bool,
     #[serde(default = "default_true")]
@@ -71,6 +73,7 @@ impl Default for AppConfig {
             lyrics_panel_open: true,
             theme_mode: ThemeMode::CoverArt,
             window_opacity: 1.0,
+            backdrop_blur: true,
             eq_enabled: false,
             eq_no_clip: true,
             eq_gains: [0.0; 10],
@@ -303,6 +306,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme_mode, ThemeMode::CoverArt);
         assert!((cfg.window_opacity - 1.0).abs() < 1e-4);
+        assert!(cfg.backdrop_blur);
         assert!(!cfg.eq_enabled);
         assert!(cfg.eq_no_clip);
         assert_eq!(cfg.eq_gains, [0.0; 10]);

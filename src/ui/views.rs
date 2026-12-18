@@ -19,8 +19,9 @@ use crate::ui::theme::{
     TEXT_SECONDARY, ZERO_RADIUS,
 };
 use crate::ui::widgets::{
-    keycap, mono_tag, paint_square_cover, segmented_option, studio_slider, styled_text_input,
-    track_row_with_meta, ui_button, TrackRowMeta, TrackRowMode,
+    back_button, ghost_icon_btn, keycap, mono_tag, paint_clipped_text, paint_square_cover,
+    segmented_option, studio_slider, styled_text_input, track_row_with_meta, ui_button,
+    TrackRowMeta, TrackRowMode,
 };
 use crate::ui::RustCloudApp;
 
@@ -64,8 +65,10 @@ pub fn show_recommendations(
 
                 let mut go_back = false;
                 let mut play_all = false;
-                let mut copy_local = false;
+                let mut save_cloud = false;
+                let mut copy_pl_url: Option<String> = None;
                 let mut open_creator: Option<u64> = None;
+                let pl_share_url = pl.share_url();
 
                 egui::Frame::NONE
                     .fill(pal.bg_inner_header)
@@ -73,53 +76,7 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            let (b_rect, b_resp) =
-                                ui.allocate_exact_size(vec2(84.0, 32.0), Sense::click());
-                            if ui.is_rect_visible(b_rect) {
-                                let hov_t = ctx.animate_bool_with_time(
-                                    b_resp.id.with("rh"),
-                                    b_resp.hovered(),
-                                    0.10,
-                                );
-                                let prs_t = ctx.animate_bool_with_time(
-                                    b_resp.id.with("rp"),
-                                    b_resp.is_pointer_button_down_on(),
-                                    0.07,
-                                );
-                                let p = ui.painter();
-                                let bg = mix_color(
-                                    mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
-                                    pal.bg_active,
-                                    prs_t,
-                                );
-                                let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
-                                p.rect_filled(b_rect, RADIUS_CTRL, bg);
-                                p.rect_stroke(
-                                    b_rect,
-                                    RADIUS_CTRL,
-                                    Stroke::new(
-                                        1.0_f32,
-                                        mix_color(pal.border_subtle, pal.border_strong, hov_t),
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                                icons::draw_back(
-                                    p,
-                                    pos2(b_rect.left() + 18.0, b_rect.center().y),
-                                    5.5,
-                                    fg,
-                                );
-                                let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
-                                p.galley(
-                                    pos2(
-                                        b_rect.left() + 32.0,
-                                        b_rect.center().y - g.size().y * 0.5,
-                                    ),
-                                    g,
-                                    fg,
-                                );
-                            }
-                            if b_resp.clicked() {
+                            if back_button(ui, ctx, pal) {
                                 go_back = true;
                             }
 
@@ -129,10 +86,28 @@ pub fn show_recommendations(
                                 play_all = true;
                             }
 
-                            if !pl.tracks.is_empty()
-                                && ui_button(ui, "Copy to local", false, false, 32.0, pal).clicked()
+                            if app.user.is_some()
+                                && !pl.tracks.is_empty()
+                                && ui_button(ui, "Save to playlists", false, false, 32.0, pal)
+                                    .clicked()
                             {
-                                copy_local = true;
+                                save_cloud = true;
+                            }
+
+                            if let Some(ref url) = pl_share_url {
+                                if ghost_icon_btn(
+                                    ui,
+                                    vec2(32.0, 32.0),
+                                    false,
+                                    false,
+                                    "Copy link",
+                                    pal,
+                                    |p, c, col| icons::draw_link(p, c, 5.8, col),
+                                )
+                                .clicked()
+                                {
+                                    copy_pl_url = Some(url.clone());
+                                }
                             }
 
                             if let Some(cid) = pl.creator_id {
@@ -169,8 +144,11 @@ pub fn show_recommendations(
                     app.open_artist(cid);
                     return;
                 }
-                if copy_local && !pl.tracks.is_empty() {
-                    app.duplicate_playlist_to_local(&pl.title, pl.tracks.clone());
+                if let Some(url) = copy_pl_url {
+                    app.copy_link(ctx, &url);
+                }
+                if save_cloud && !pl.tracks.is_empty() {
+                    app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
                 }
                 if play_all && !pl.tracks.is_empty() {
                     app.play_from_list(pl.tracks.clone(), 0);
@@ -196,6 +174,7 @@ pub fn show_recommendations(
 
                 let mut play_idx: Option<usize> = None;
                 let mut toggle_like: Option<(u64, bool)> = None;
+                let mut copy_link_url: Option<String> = None;
                 let mut enqueue_track: Option<Track> = None;
                 let mut pick_playlist_track: Option<Track> = None;
                 let mut open_artist: Option<u64> = None;
@@ -228,6 +207,9 @@ pub fn show_recommendations(
                             if act.toggle_like {
                                 toggle_like = Some((track.id, !track.liked));
                             }
+                            if act.copy_link {
+                                copy_link_url = track.share_url();
+                            }
                             if act.add_to_queue {
                                 enqueue_track = Some(track.clone());
                             }
@@ -246,6 +228,9 @@ pub fn show_recommendations(
                 }
                 if let Some((tid, liked)) = toggle_like {
                     app.toggle_like(tid, liked);
+                }
+                if let Some(url) = copy_link_url {
+                    app.copy_link(ctx, &url);
                 }
                 if let Some(track) = enqueue_track {
                     app.enqueue_track(track);
@@ -283,7 +268,7 @@ pub fn show_recommendations(
             } else {
                 String::new()
             };
-            ("More of what you like", meta)
+            ("Made for you", meta)
         }
         ForYouTab::RecentlyPlayed => {
             let meta = if !app.play_history.is_empty() {
@@ -335,7 +320,7 @@ pub fn show_recommendations(
                 if let Some(next) = segmented_option(
                     ui,
                     "for_you_subtab",
-                    &["More of what you like", "Recently played"],
+                    &["Made for you", "Recently played"],
                     sel_tab,
                     pal,
                 ) {
@@ -437,7 +422,7 @@ pub fn show_recommendations(
 
             if app.for_you_tab == ForYouTab::MoreOfWhatYouLike {
                 if let Some(ref basis) = app.rec_basis_label {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(basis).font(regular(12.0)).color(TEXT_MUTED));
                         if app.rec_recent_only || app.rec_focus_track.is_some() {
@@ -509,6 +494,7 @@ pub fn show_recommendations(
 
         let mut play_idx: Option<usize> = None;
         let mut toggle_like: Option<(u64, bool)> = None;
+        let mut copy_link_url: Option<String> = None;
         let mut enqueue_track: Option<Track> = None;
         let mut pick_playlist_track: Option<Track> = None;
         let mut open_artist: Option<u64> = None;
@@ -541,6 +527,9 @@ pub fn show_recommendations(
                     if act.toggle_like {
                         toggle_like = Some((track.id, !track.liked));
                     }
+                    if act.copy_link {
+                        copy_link_url = track.share_url();
+                    }
                     if act.add_to_queue {
                         enqueue_track = Some(track.clone());
                     }
@@ -560,6 +549,9 @@ pub fn show_recommendations(
         }
         if let Some((tid, liked)) = toggle_like {
             app.toggle_like(tid, liked);
+        }
+        if let Some(url) = copy_link_url {
+            app.copy_link(ctx, &url);
         }
         if let Some(track) = enqueue_track {
             app.enqueue_track(track);
@@ -640,6 +632,7 @@ pub fn show_recommendations(
     let mut open_playlist: Option<(u64, bool)> = None;
     let mut play_track_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -660,7 +653,7 @@ pub fn show_recommendations(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Mixes & stations")
+                                RichText::new("Made for you")
                                     .font(semibold(13.0))
                                     .color(TEXT_PRIMARY),
                             );
@@ -673,7 +666,7 @@ pub fn show_recommendations(
                             });
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
 
                         ScrollArea::horizontal()
                             .id_salt("rec_playlists_shelf")
@@ -754,19 +747,15 @@ pub fn show_recommendations(
                                                 );
                                             }
 
-                                            let p = ui.painter();
                                             let title_clip = Rect::from_min_size(
-                                                pos2(rect.left() + 10.0, art_rect.bottom() + 8.0),
-                                                vec2(card_w - 20.0, 18.0),
+                                                pos2(rect.left() + art_pad, art_rect.bottom() + 8.0),
+                                                vec2(card_w - art_pad * 2.0, 18.0),
                                             );
-                                            let tg = p.layout_no_wrap(
-                                                pl.title.clone(),
+                                            paint_clipped_text(
+                                                ui,
+                                                title_clip,
+                                                &pl.title,
                                                 semibold(12.0),
-                                                TEXT_PRIMARY,
-                                            );
-                                            p.with_clip_rect(title_clip).galley(
-                                                title_clip.left_top(),
-                                                tg,
                                                 TEXT_PRIMARY,
                                             );
 
@@ -780,17 +769,14 @@ pub fn show_recommendations(
                                                 pl.creator.clone()
                                             };
                                             let meta_clip = Rect::from_min_size(
-                                                pos2(rect.left() + 10.0, title_clip.bottom() + 4.0),
-                                                vec2(card_w - 20.0, 16.0),
+                                                pos2(rect.left() + art_pad, title_clip.bottom() + 4.0),
+                                                vec2(card_w - art_pad * 2.0, 16.0),
                                             );
-                                            let mg = p.layout_no_wrap(
-                                                meta_txt,
+                                            paint_clipped_text(
+                                                ui,
+                                                meta_clip,
+                                                &meta_txt,
                                                 regular(11.0),
-                                                TEXT_MUTED,
-                                            );
-                                            p.with_clip_rect(meta_clip).galley(
-                                                meta_clip.left_top(),
-                                                mg,
                                                 TEXT_MUTED,
                                             );
                                         }
@@ -802,7 +788,7 @@ pub fn show_recommendations(
                                         }
                                     }
                                 });
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                             });
                     });
             }
@@ -875,6 +861,9 @@ pub fn show_recommendations(
                     if act.toggle_like {
                         toggle_like = Some((track.id, !track.liked));
                     }
+                    if act.copy_link {
+                        copy_link_url = track.share_url();
+                    }
                     if act.add_to_queue {
                         enqueue_track = Some(track.clone());
                     }
@@ -898,6 +887,9 @@ pub fn show_recommendations(
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
     }
     if let Some(track) = enqueue_track {
         app.enqueue_track(track);
@@ -1007,7 +999,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
                     trigger_submit = true;
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             let sel = match app.search_mode {
                 SearchMode::Tracks => 0,
                 SearchMode::Artists => 1,
@@ -1199,6 +1191,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -1231,6 +1224,9 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.copy_link {
+                    copy_link_url = track.share_url();
                 }
                 if act.add_to_queue {
                     enqueue_track = Some(track.clone());
@@ -1266,6 +1262,9 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
     }
     if let Some(track) = enqueue_track {
         app.enqueue_track(track);
@@ -1498,6 +1497,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
 
     let mut play_display_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -1540,6 +1540,9 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 if act.toggle_like {
                     toggle_like = Some((item.track.id, !item.track.liked));
                 }
+                if act.copy_link {
+                    copy_link_url = item.track.share_url();
+                }
                 if act.add_to_queue {
                     enqueue_track = Some(item.track.clone());
                 }
@@ -1576,6 +1579,9 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
     }
     if let Some(track) = enqueue_track {
         app.enqueue_track(track);
@@ -1708,6 +1714,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -1740,6 +1747,9 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.copy_link {
+                    copy_link_url = track.share_url();
                 }
                 if act.add_to_queue {
                     enqueue_track = Some(track.clone());
@@ -1774,6 +1784,9 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
     }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
+    }
     if let Some(track) = enqueue_track {
         app.enqueue_track(track);
     }
@@ -1794,13 +1807,13 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             let count_str = track_count_label(pl.tracks.len().max(pl.track_count));
             section_header(ui, &pl.title, &count_str, pal);
 
-            let is_owned_cloud = !pl.is_local
-                && app.has_direct_token()
-                && app.user.as_ref().is_some_and(|u| pl.creator_id == Some(u.id));
+            let is_owned_cloud = app.is_owned_cloud_playlist(&pl);
+            let can_edit_meta = pl.is_local || is_owned_cloud;
+            let pl_share_url = pl.share_url();
 
             let mut go_back = false;
             let mut play_all = false;
-            let mut copy_local = false;
+            let mut copy_pl_url: Option<String> = None;
             let mut export_sc = false;
             let mut commit_rename = false;
             let mut confirm_delete = false;
@@ -1812,54 +1825,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        // Back button with clean vector arrow
-                        let (b_rect, b_resp) =
-                            ui.allocate_exact_size(vec2(84.0, 32.0), Sense::click());
-                        if ui.is_rect_visible(b_rect) {
-                            let hov_t = ctx.animate_bool_with_time(
-                                b_resp.id.with("h"),
-                                b_resp.hovered(),
-                                0.10,
-                            );
-                            let prs_t = ctx.animate_bool_with_time(
-                                b_resp.id.with("p"),
-                                b_resp.is_pointer_button_down_on(),
-                                0.07,
-                            );
-                            let p = ui.painter();
-                            let bg = mix_color(
-                                mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
-                                pal.bg_active,
-                                prs_t,
-                            );
-                            let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
-                            p.rect_filled(b_rect, RADIUS_CTRL, bg);
-                            p.rect_stroke(
-                                b_rect,
-                                RADIUS_CTRL,
-                                Stroke::new(
-                                    1.0_f32,
-                                    mix_color(pal.border_subtle, pal.border_strong, hov_t),
-                                ),
-                                StrokeKind::Inside,
-                            );
-                            icons::draw_back(
-                                p,
-                                pos2(b_rect.left() + 18.0, b_rect.center().y),
-                                5.5,
-                                fg,
-                            );
-                            let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
-                            p.galley(
-                                pos2(
-                                    b_rect.left() + 32.0,
-                                    b_rect.center().y - g.size().y * 0.5,
-                                ),
-                                g,
-                                fg,
-                            );
-                        }
-                        if b_resp.clicked() {
+                        if back_button(ui, ctx, pal) {
                             go_back = true;
                         }
 
@@ -1869,19 +1835,35 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                             play_all = true;
                         }
 
-                        if pl.is_local {
-                            if !app.rename_playlist_open {
-                                if ui_button(ui, "Rename", false, false, 32.0, pal).clicked() {
-                                    app.rename_playlist_open = true;
-                                    app.rename_playlist_name = pl.title.clone();
-                                    app.delete_playlist_confirm = false;
-                                }
+                        if let Some(ref url) = pl_share_url {
+                            if ghost_icon_btn(
+                                ui,
+                                vec2(32.0, 32.0),
+                                false,
+                                false,
+                                "Copy playlist link",
+                                pal,
+                                |p, c, col| icons::draw_link(p, c, 5.8, col),
+                            )
+                            .clicked()
+                            {
+                                copy_pl_url = Some(url.clone());
                             }
-                            if app.has_direct_token() && !pl.tracks.is_empty() {
+                        }
+
+                        if can_edit_meta {
+                            if !app.rename_playlist_open
+                                && ui_button(ui, "Rename", false, false, 32.0, pal).clicked()
+                            {
+                                app.rename_playlist_open = true;
+                                app.rename_playlist_name = pl.title.clone();
+                                app.delete_playlist_confirm = false;
+                            }
+                            if pl.is_local && app.user.is_some() && !pl.tracks.is_empty() {
                                 let exp_lbl = if app.playlist_exporting {
-                                    "Exporting..."
+                                    "Syncing..."
                                 } else {
-                                    "Export to SC"
+                                    "Upload to SC"
                                 };
                                 if ui_button(ui, exp_lbl, false, false, 32.0, pal).clicked()
                                     && !app.playlist_exporting
@@ -1901,38 +1883,33 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                                 app.delete_playlist_confirm = true;
                                 app.rename_playlist_open = false;
                             }
-                            mono_tag(ui, "Local", TEXT_MUTED, pal);
-                        } else {
-                            if !pl.tracks.is_empty()
-                                && ui_button(ui, "Copy to local", false, false, 32.0, pal).clicked()
-                            {
-                                copy_local = true;
+                            if pl.is_local {
+                                mono_tag(ui, "Local", TEXT_MUTED, pal);
                             }
-                            if let Some(cid) = pl.creator_id {
-                                let lbl = format!("by {}", pl.creator);
-                                let resp = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(lbl)
-                                            .font(regular(12.0))
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .frame(false),
-                                );
-                                if resp.clicked() {
-                                    open_creator = Some(cid);
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new(format!("by {}", pl.creator))
+                        } else if let Some(cid) = pl.creator_id {
+                            let lbl = format!("by {}", pl.creator);
+                            let resp = ui.add(
+                                egui::Button::new(
+                                    RichText::new(lbl)
                                         .font(regular(12.0))
                                         .color(TEXT_SECONDARY),
-                                );
+                                )
+                                .frame(false),
+                            );
+                            if resp.clicked() {
+                                open_creator = Some(cid);
                             }
+                        } else {
+                            ui.label(
+                                RichText::new(format!("by {}", pl.creator))
+                                    .font(regular(12.0))
+                                    .color(TEXT_SECONDARY),
+                            );
                         }
                     });
 
-                    if pl.is_local && app.rename_playlist_open {
-                        ui.add_space(10.0);
+                    if can_edit_meta && app.rename_playlist_open {
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let w = (ui.available_width() - 168.0).clamp(140.0, 320.0);
@@ -1968,20 +1945,20 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 app.open_artist(cid);
                 return;
             }
+            if let Some(url) = copy_pl_url {
+                app.copy_link(ctx, &url);
+            }
             if confirm_delete {
-                app.delete_local_playlist(pl.id);
+                app.delete_playlist(pl.id);
                 return;
             }
             if commit_rename {
                 let new_title = app.rename_playlist_name.clone();
-                app.rename_local_playlist(pl.id, &new_title);
+                app.rename_playlist(pl.id, &new_title);
                 app.rename_playlist_open = false;
             }
             if export_sc {
                 app.export_local_playlist_to_soundcloud(pl.id);
-            }
-            if copy_local && !pl.tracks.is_empty() {
-                app.duplicate_playlist_to_local(&pl.title, pl.tracks.clone());
             }
             if play_all && !pl.tracks.is_empty() {
                 app.play_from_list(pl.tracks.clone(), 0);
@@ -1996,7 +1973,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                                 .font(regular(12.0))
                                 .color(TEXT_MUTED),
                         );
-                    } else if pl.is_local {
+                    } else if can_edit_meta {
                         ui.label(
                             RichText::new("This playlist is empty")
                                 .font(semibold(14.0))
@@ -2005,7 +1982,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "Use the playlist icon on any track in Search, Following, Likes, or Queue",
+                                "Use the playlist icon on any track in Made for you, Search, Following, Likes, or Queue",
                             )
                             .font(regular(12.0))
                             .color(TEXT_MUTED),
@@ -2034,6 +2011,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
 
             let mut play_idx: Option<usize> = None;
             let mut toggle_like: Option<(u64, bool)> = None;
+            let mut copy_link_url: Option<String> = None;
             let mut enqueue_track: Option<Track> = None;
             let mut pick_playlist_track: Option<Track> = None;
             let mut remove_idx: Option<usize> = None;
@@ -2046,15 +2024,10 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     for (idx, track) in pl.tracks.iter().enumerate() {
-                        let mode = if pl.is_local {
+                        let mode = if can_edit_meta {
                             TrackRowMode::EditablePlaylist {
                                 can_move_up: idx > 0,
                                 can_move_down: idx + 1 < track_len,
-                            }
-                        } else if is_owned_cloud {
-                            TrackRowMode::EditablePlaylist {
-                                can_move_up: false,
-                                can_move_down: false,
                             }
                         } else {
                             TrackRowMode::Standard
@@ -2080,6 +2053,9 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                         }
                         if act.toggle_like {
                             toggle_like = Some((track.id, !track.liked));
+                        }
+                        if act.copy_link {
+                            copy_link_url = track.share_url();
                         }
                         if act.add_to_queue {
                             enqueue_track = Some(track.clone());
@@ -2108,6 +2084,9 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             if let Some((tid, liked)) = toggle_like {
                 app.toggle_like(tid, liked);
             }
+            if let Some(url) = copy_link_url {
+                app.copy_link(ctx, &url);
+            }
             if let Some(track) = enqueue_track {
                 app.enqueue_track(track);
             }
@@ -2118,7 +2097,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 app.remove_track_from_playlist(pl.id, idx);
             }
             if let Some((idx, delta)) = move_action {
-                app.move_local_playlist_track(pl.id, idx, delta);
+                app.move_playlist_track(pl.id, idx, delta);
             }
             if let Some(aid) = open_artist {
                 app.open_artist(aid);
@@ -2127,7 +2106,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
         }
     }
 
-    let total_count = app.local_playlists.len() + app.playlists.len();
+    let total_count = app.playlists.len() + app.local_playlists.len();
     let count_str = if app.playlists_loading && total_count == 0 {
         "Loading...".to_string()
     } else if total_count > 0 {
@@ -2141,22 +2120,24 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
     };
     section_header(ui, "Playlists", &count_str, pal);
 
-    // Top toolbar: + New playlist inline creator + All / Local / SoundCloud filter.
+    // Top toolbar: Cloud playlist creator + Refresh (+ filter only if legacy local playlists exist).
     let mut create_name: Option<String> = None;
-    let has_both_sources = !app.local_playlists.is_empty() && !app.playlists.is_empty();
+    let mut trigger_refresh = false;
+    let has_legacy_local = !app.local_playlists.is_empty();
+    let has_both_sources = has_legacy_local && !app.playlists.is_empty();
     egui::Frame::NONE
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
             if app.new_playlist_open {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let w = (ui.available_width() - 176.0).clamp(140.0, 340.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    let w = (ui.available_width() - 316.0).clamp(160.0, 320.0);
                     let resp = styled_text_input(
                         ui,
                         "new_playlist_input",
                         &mut app.new_playlist_name,
-                        "New playlist name",
+                        "New SoundCloud playlist",
                         w,
                         32.0,
                         false,
@@ -2164,9 +2145,25 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                         false,
                         pal,
                     );
+                    if let Some(vis) = segmented_option(
+                        ui,
+                        "new_playlist_visibility",
+                        &["Private", "Public"],
+                        usize::from(app.new_playlist_public),
+                        pal,
+                    ) {
+                        app.new_playlist_public = vis == 1;
+                    }
                     let enter =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui_button(ui, "Create", true, false, 32.0, pal).clicked() || enter {
+                    let create_lbl = if app.playlist_exporting {
+                        "Creating..."
+                    } else {
+                        "Create"
+                    };
+                    if (ui_button(ui, create_lbl, true, false, 32.0, pal).clicked() || enter)
+                        && !app.playlist_exporting
+                    {
                         create_name = Some(app.new_playlist_name.clone());
                     }
                     if ui_button(ui, "Cancel", false, false, 32.0, pal).clicked() {
@@ -2177,46 +2174,60 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if ui_button(ui, "New playlist", true, false, 32.0, pal).clicked() {
-                        app.new_playlist_open = true;
-                        app.new_playlist_name.clear();
+                    if app.user.is_some() {
+                        if ui_button(ui, "New playlist", true, false, 32.0, pal).clicked() {
+                            app.new_playlist_open = true;
+                            app.new_playlist_name.clear();
+                            app.new_playlist_public = false;
+                        }
+                        let ref_lbl = if app.playlists_loading {
+                            "Loading..."
+                        } else {
+                            "Refresh"
+                        };
+                        if ui_button(ui, ref_lbl, false, false, 32.0, pal).clicked()
+                            && !app.playlists_loading
+                        {
+                            trigger_refresh = true;
+                        }
+                    } else if ui_button(ui, "Sign in to sync", true, false, 32.0, pal).clicked() {
+                        app.nav_tab = crate::models::NavTab::Settings;
                     }
                     if has_both_sources {
                         let sel = match app.playlist_filter {
                             PlaylistFilter::All => 0,
-                            PlaylistFilter::Local => 1,
-                            PlaylistFilter::Cloud => 2,
+                            PlaylistFilter::Cloud => 1,
+                            PlaylistFilter::Local => 2,
                         };
                         if let Some(next) = segmented_option(
                             ui,
                             "playlist_source_filter",
-                            &["All", "Local", "SoundCloud"],
+                            &["All", "SoundCloud", "Local"],
                             sel,
                             pal,
                         ) {
                             app.playlist_filter = match next {
-                                1 => PlaylistFilter::Local,
-                                2 => PlaylistFilter::Cloud,
+                                1 => PlaylistFilter::Cloud,
+                                2 => PlaylistFilter::Local,
                                 _ => PlaylistFilter::All,
                             };
-                        }
-                    }
-                    if app.user.is_none() {
-                        if ui_button(ui, "Sign in to sync SC", false, false, 32.0, pal).clicked() {
-                            app.nav_tab = crate::models::NavTab::Settings;
                         }
                     }
                 });
             }
         });
 
+    if trigger_refresh {
+        app.load_playlists();
+    }
+
     if let Some(name) = create_name {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
-            let new_id = app.create_new_local_playlist(trimmed, Vec::new());
+            let is_public = app.new_playlist_public;
+            app.create_cloud_playlist(trimmed, is_public, Vec::new());
             app.new_playlist_open = false;
             app.new_playlist_name.clear();
-            app.open_playlist(new_id);
             return;
         }
     }
@@ -2227,11 +2238,11 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
         PlaylistFilter::All
     };
     let mut visible_playlists = Vec::with_capacity(total_count);
-    if matches!(filter, PlaylistFilter::All | PlaylistFilter::Local) {
-        visible_playlists.extend(app.local_playlists.iter().cloned());
-    }
     if matches!(filter, PlaylistFilter::All | PlaylistFilter::Cloud) {
         visible_playlists.extend(app.playlists.iter().cloned());
+    }
+    if matches!(filter, PlaylistFilter::All | PlaylistFilter::Local) {
+        visible_playlists.extend(app.local_playlists.iter().cloned());
     }
 
     if visible_playlists.is_empty() {
@@ -2239,19 +2250,20 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
         ui.vertical_centered(|ui| {
             let msg = if app.playlists_loading {
                 "Loading playlists..."
+            } else if app.user.is_none() {
+                "Sign in to sync your SoundCloud playlists"
             } else {
-                "No playlists yet"
+                "No SoundCloud playlists yet"
             };
             ui.label(RichText::new(msg).font(semibold(14.0)).color(TEXT_SECONDARY));
             if !app.playlists_loading {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "Create a local playlist above or add tracks from any list",
-                    )
-                    .font(regular(12.0))
-                    .color(TEXT_MUTED),
-                );
+                let hint = if app.user.is_none() {
+                    "Connect your SoundCloud account in Settings to create and manage cloud playlists"
+                } else {
+                    "Create a SoundCloud playlist above or add tracks from any list"
+                };
+                ui.label(RichText::new(hint).font(regular(12.0)).color(TEXT_MUTED));
             }
         });
         return;
@@ -2307,19 +2319,15 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                                         .and_then(|u| app.artwork.get_or_request(ctx, u));
                                     paint_square_cover(ui, art_rect, tex, false, pal);
 
-                                    let p = ui.painter();
                                     let title_clip = Rect::from_min_size(
-                                        pos2(rect.left() + 10.0, art_rect.bottom() + 8.0),
-                                        vec2(card_w - 20.0, 20.0),
+                                        pos2(rect.left() + art_pad, art_rect.bottom() + 8.0),
+                                        vec2(card_w - art_pad * 2.0, 20.0),
                                     );
-                                    let tg = p.layout_no_wrap(
-                                        pl.title.clone(),
+                                    paint_clipped_text(
+                                        ui,
+                                        title_clip,
+                                        &pl.title,
                                         semibold(12.0),
-                                        TEXT_PRIMARY,
-                                    );
-                                    p.with_clip_rect(title_clip).galley(
-                                        title_clip.left_top(),
-                                        tg,
                                         TEXT_PRIMARY,
                                     );
 
@@ -2333,13 +2341,14 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                                         count_lbl
                                     };
                                     let meta_clip = Rect::from_min_size(
-                                        pos2(rect.left() + 10.0, title_clip.bottom()),
-                                        vec2(card_w - 20.0, 16.0),
+                                        pos2(rect.left() + art_pad, title_clip.bottom()),
+                                        vec2(card_w - art_pad * 2.0, 16.0),
                                     );
-                                    let mg = p.layout_no_wrap(meta, mono(11.0), TEXT_MUTED);
-                                    p.with_clip_rect(meta_clip).galley(
-                                        meta_clip.left_top(),
-                                        mg,
+                                    paint_clipped_text(
+                                        ui,
+                                        meta_clip,
+                                        &meta,
+                                        mono(11.0),
                                         TEXT_MUTED,
                                     );
                                 }
@@ -2418,7 +2427,9 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
             } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui_button(ui, "Save as playlist", true, false, 32.0, pal).clicked() {
+                    if app.user.is_some()
+                        && ui_button(ui, "Save as playlist", true, false, 32.0, pal).clicked()
+                    {
                         app.queue_save_open = true;
                         app.queue_save_name = format!("Queue ({})", app.queue.len());
                     }
@@ -2433,7 +2444,7 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             let tracks = app.queue.clone();
-            app.create_new_local_playlist(trimmed, tracks);
+            app.create_cloud_playlist(trimmed, false, tracks);
             app.queue_save_open = false;
             app.queue_save_name.clear();
         }
@@ -2453,6 +2464,7 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     let mut play_idx: Option<usize> = None;
     let mut remove_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
 
@@ -2487,6 +2499,9 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
                 }
+                if act.copy_link {
+                    copy_link_url = track.share_url();
+                }
                 if act.add_to_playlist {
                     pick_playlist_track = Some(track.clone());
                 }
@@ -2504,6 +2519,9 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
     }
     if let Some(track) = pick_playlist_track {
         app.open_playlist_picker(track);
@@ -2563,10 +2581,10 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                         setting_row(
                             ui,
                             "Window opacity",
-                            Some("Frosted glass blur behind background — text and artwork stay opaque"),
+                            Some("Background translucency — text and artwork stay opaque"),
                             196.0,
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
                                     RichText::new(format!("{win_pct}%"))
                                         .font(mono(11.0))
@@ -2587,6 +2605,28 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                 }
                             },
                         );
+
+                        card_divider(ui, pal);
+
+                        let blur_sub = if !app.cfg.backdrop_blur {
+                            "Plain transparent background without blur"
+                        } else if app.cfg.window_opacity >= 0.995 {
+                            "Blurs background once window opacity is below 100%"
+                        } else {
+                            "Native frosted-glass blur active behind window"
+                        };
+                        setting_row(ui, "Backdrop blur", Some(blur_sub), 112.0, |ui| {
+                            let sel = usize::from(app.cfg.backdrop_blur);
+                            if let Some(next) = segmented_option(
+                                ui,
+                                "settings_backdrop_blur",
+                                &["Off", "On"],
+                                sel,
+                                pal,
+                            ) {
+                                app.set_backdrop_blur(next == 1);
+                            }
+                        });
                     });
 
                     // ── Account ────────────────────────────────────────────────
@@ -2611,7 +2651,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                             );
                         } else {
                             egui::Frame::NONE
-                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .inner_margin(egui::Margin::same(16))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
@@ -2688,7 +2728,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                             card_divider(ui, pal);
 
                             egui::Frame::NONE
-                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .inner_margin(egui::Margin::same(16))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
@@ -2844,7 +2884,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                         card_divider(ui, pal);
 
                         egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .inner_margin(egui::Margin::same(16))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
@@ -2852,7 +2892,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                         .font(regular(13.0))
                                         .color(TEXT_PRIMARY),
                                 );
-                                ui.add_space(3.0);
+                                ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(
                                         "Automatically clears oldest cached tracks once exceeded",
@@ -2860,7 +2900,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     .font(regular(11.0))
                                     .color(TEXT_MUTED),
                                 );
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                                 let preset_labels =
                                     ["50 MB", "100 MB", "250 MB", "500 MB", "1 GB", "Off"];
                                 let sel = CACHE_LIMIT_PRESETS_MB
@@ -2894,7 +2934,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                     settings_section_label(ui, "Equalizer", false);
                     settings_card(ui, content_w, pal, |ui| {
                         egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .inner_margin(egui::Margin::same(16))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let eq_res = equalizer::show_equalizer_body(
@@ -2945,33 +2985,33 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                                     keycap(ui, "Space", pal);
                                     ui.label(
                                         RichText::new("Play").font(regular(11.0)).color(TEXT_MUTED),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     keycap(ui, "Ctrl+F", pal);
                                     ui.label(
                                         RichText::new("Search")
                                             .font(regular(11.0))
                                             .color(TEXT_MUTED),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     keycap(ui, "Ctrl+L", pal);
                                     ui.label(
                                         RichText::new("Lyrics")
                                             .font(regular(11.0))
                                             .color(TEXT_MUTED),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     keycap(ui, "Ctrl+E", pal);
                                     ui.label(
                                         RichText::new("Equalizer")
                                             .font(regular(11.0))
                                             .color(TEXT_MUTED),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     keycap(ui, "Ctrl+Left/Right", pal);
                                     ui.label(
                                         RichText::new("Track")
@@ -3135,7 +3175,7 @@ fn setting_row(
     control: impl FnOnce(&mut Ui),
 ) {
     egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        .inner_margin(egui::Margin::symmetric(16, 12))
         .show(ui, |ui| {
             let full_w = ui.available_width();
             let row_h = if subtitle.is_some() { 36.0 } else { 32.0 };

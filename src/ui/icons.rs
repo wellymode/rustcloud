@@ -464,3 +464,41 @@ pub fn draw_external_link(p: &Painter, c: Pos2, r: f32, color: Color32) {
     p.line_segment([pos2(c.x + r * 0.16, ty), pos2(rx, ty)], s);
     p.line_segment([pos2(rx, ty), pos2(rx, c.y - r * 0.16)], s);
 }
+
+/// Crisp 45-degree geometric chain-link glyph for copying SoundCloud links (1.35px stroke).
+pub fn draw_link(p: &Painter, c: Pos2, r: f32, color: Color32) {
+    let s = Stroke::new(LINE_STROKE, color);
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let pt = |along: f32, perp: f32| {
+        pos2(
+            c.x + (along * diag + perp * diag) * r,
+            c.y + (-along * diag + perp * diag) * r,
+        )
+    };
+    // Upper-right link capsule
+    p.add(Shape::line(
+        vec![
+            pt(0.06, -0.34),
+            pt(0.54, -0.34),
+            pt(0.84, -0.14),
+            pt(0.84, 0.14),
+            pt(0.54, 0.34),
+            pt(0.20, 0.34),
+        ],
+        s,
+    ));
+    // Lower-left link capsule
+    p.add(Shape::line(
+        vec![
+            pt(-0.06, 0.34),
+            pt(-0.54, 0.34),
+            pt(-0.84, 0.14),
+            pt(-0.84, -0.14),
+            pt(-0.54, -0.34),
+            pt(-0.20, -0.34),
+        ],
+        s,
+    ));
+    // Center interlocking bridge
+    p.line_segment([pt(-0.34, 0.0), pt(0.34, 0.0)], s);
+}

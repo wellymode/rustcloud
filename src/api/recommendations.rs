@@ -1,23 +1,27 @@
-//! On-demand taste-based "More of what you like" recommendation engine.
+//! On-demand "Made for you" recommendation engine powered directly by SoundCloud's
+//! official Discover system playlists and related-track graph — with zero browser cookies
+//! required.
 //!
-//! Works identically for every user (OAuth Allow, direct token, or guest with local play
-//! history) without requiring SoundCloud browser cookies or `/mixed-selections`:
-//! - Never falls back to random global charts or generic genre searches.
-//! - Uses multi-seed consensus ranking across up to 4 diverse seeds drawn from local
-//!   recent plays, liked tracks, and library playlists (`/tracks/{seed}/related`), rewarding
-//!   tracks independently connected to multiple seeds while excluding already-liked and
-//!   recently-played tracks and capping per-artist repeats.
-//! - Builds personalized Track Stations and Artist Mixes directly from the listener's recent
-//!   plays and likes, resolving them cleanly via `/tracks/{seed}/related` and artist top tracks.
-//! - Strictly on demand (zero background timers) and strictly bounded (`MAX_REC_PLAYLISTS`,
-//!   `MAX_REC_TRACKS`).
+//! - Works identically for every user (one-click OAuth Allow, direct token, or guest with
+//!   local play history) without ever requiring SoundCloud browser cookies:
+//!   - Resolves SoundCloud's official public `discover/sets` system playlists
+//!     (`soundcloud:system-playlists:artist-stations:{id}` and
+//!     `soundcloud:system-playlists:track-stations:{id}` — 50-track official SoundCloud
+//!     algorithmic mixes with real `permalink_url` share links) via public `client_id`.
+//!   - Synthesizes `Daily Mix` and `Discovery Mix` playlists from the listener's recent plays,
+//!     likes, and multi-seed `/tracks/{seed}/related` consensus (excluding already-liked and
+//!     recently-played tracks, capping per-artist repeats, never falling back to generic charts).
+//!   - When signed in with a direct `oauth_token`, additionally pulls SoundCloud's personal
+//!     `/mixed-selections` shelves (strictly filtering out generic Charts/Trending/Moods).
+//!   - Strictly on demand (zero background timers) and strictly bounded (`MAX_REC_PLAYLISTS`,
+//!     `MAX_REC_TRACKS`).
 
 use std::collections::{HashMap, HashSet};
 
 use reqwest::Method;
 use serde::Deserialize;
 
-use crate::api::catalog::{map_raw_track, RawTrackDto};
+use crate::api::catalog::{compact_artwork_url, map_raw_track, normalize_nfc, RawTrackDto, RawUserDto};
 use crate::api::{SoundCloudClient, SC_API_V2};
 use crate::models::{
     Playlist, RecommendationsData, RecommendedPlaylist, RecommendedPlaylistSource, Track,
@@ -50,6 +54,222 @@ pub struct RecommendationInput {
 struct RelatedTracksResponse {
     #[serde(default)]
     collection: Vec<RawTrackDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SystemPlaylistResponse {
+    #[serde(default)]
+    tracks: Vec<RawTrackDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MixedSelectionsResponse {
+    #[serde(default)]
+    collection: Vec<SelectionDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectionDto {
+    urn: Option<String>,
+    tracking_feature_name: Option<String>,
+    title: Option<String>,
+    short_title: Option<String>,
+    items: Option<SelectionItemsDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectionItemsDto {
+    #[serde(default)]
+    collection: Vec<MixedPlaylistItemDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MixedPlaylistItemDto {
+    id: Option<u64>,
+    urn: Option<String>,
+    title: Option<String>,
+    short_title: Option<String>,
+    description: Option<String>,
+    short_description: Option<String>,
+    permalink_url: Option<String>,
+    artwork_url: Option<String>,
+    calculated_artwork_url: Option<String>,
+    track_count: Option<usize>,
+    user: Option<RawUserDto>,
+    #[serde(default)]
+    tracks: Vec<RawTrackDto>,
+}
+
+fn is_generic_shelf_text(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [
+        "charts",
+        "top 50",
+        "trending",
+        "new & hot",
+        "new and hot",
+        "moods",
+        "workout",
+        "party",
+        "chill",
+        "study",
+        "focus",
+        "sleep",
+        "curated",
+    ]
+    .iter()
+    .any(|kw| l.contains(kw))
+}
+
+fn is_personalized_text(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [
+        "mixed for you",
+        "made for you",
+        "more of what you like",
+        "daily drop",
+        "weekly",
+        "the upload",
+        "personalized",
+        "because you liked",
+        "stations",
+        "for you",
+    ]
+    .iter()
+    .any(|kw| l.contains(kw))
+}
+
+fn parse_personalized_mixed_selections(
+    resp: MixedSelectionsResponse,
+    max_playlists: usize,
+) -> Vec<RecommendedPlaylist> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for sel in resp.collection {
+        let fields = [
+            sel.urn.as_deref().unwrap_or(""),
+            sel.tracking_feature_name.as_deref().unwrap_or(""),
+            sel.title.as_deref().unwrap_or(""),
+            sel.short_title.as_deref().unwrap_or(""),
+        ];
+        if fields.iter().any(|f| is_generic_shelf_text(f)) {
+            continue;
+        }
+        let shelf_personalized = fields.iter().any(|f| is_personalized_text(f));
+        let Some(items) = sel.items else {
+            continue;
+        };
+        for raw in items.collection {
+            if out.len() >= max_playlists {
+                return out;
+            }
+            let item_personalized = raw.urn.as_deref().is_some_and(|u| {
+                let l = u.to_ascii_lowercase();
+                l.contains("personalized-tracks")
+                    || l.contains("track-stations")
+                    || l.contains("artist-stations")
+                    || l.contains("daily-drop")
+                    || l.contains("weekly")
+                    || l.contains("the-upload")
+            });
+            if !shelf_personalized && !item_personalized {
+                continue;
+            }
+            let urn_clean = raw
+                .urn
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let is_system = urn_clean
+                .as_deref()
+                .is_some_and(|u| u.contains("system-playlists"));
+            let id = match raw.id.filter(|&i| i > 0) {
+                Some(i) => i,
+                None => match urn_clean.as_deref() {
+                    Some(u) => synthetic_station_id(u),
+                    None => continue,
+                },
+            };
+            if !seen_ids.insert(id) {
+                continue;
+            }
+            let title = raw
+                .title
+                .as_deref()
+                .or(raw.short_title.as_deref())
+                .map(normalize_nfc)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Mixed for you".to_string());
+            let creator_id = raw.user.as_ref().and_then(|u| u.id);
+            let creator = raw
+                .user
+                .as_ref()
+                .and_then(|u| u.username.as_deref())
+                .map(normalize_nfc)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Made for you".to_string());
+            let first_art = raw
+                .tracks
+                .first()
+                .and_then(|t| t.artwork_url.as_deref());
+            let artwork_url = compact_artwork_url(
+                raw.artwork_url
+                    .as_deref()
+                    .or(raw.calculated_artwork_url.as_deref())
+                    .or(first_art),
+            );
+            let permalink_url = raw
+                .permalink_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tracks: Vec<Track> = raw
+                .tracks
+                .into_iter()
+                .filter_map(|t| map_raw_track(t, false))
+                .collect();
+            let track_count = raw.track_count.unwrap_or(tracks.len()).max(tracks.len());
+            let subtitle = raw
+                .short_description
+                .as_deref()
+                .or(raw.description.as_deref())
+                .map(normalize_nfc)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 46)
+                .or_else(|| Some("SoundCloud Made for you".to_string()));
+            let source = if is_system {
+                if let Some(urn) = urn_clean {
+                    RecommendedPlaylistSource::SystemPlaylist {
+                        urn,
+                        fallback_track_id: tracks.first().map(|t| t.id),
+                        fallback_artist_id: creator_id,
+                    }
+                } else {
+                    RecommendedPlaylistSource::SoundCloudPlaylist
+                }
+            } else {
+                RecommendedPlaylistSource::SoundCloudPlaylist
+            };
+            out.push(RecommendedPlaylist {
+                playlist: Playlist {
+                    id,
+                    title,
+                    creator,
+                    creator_id,
+                    is_album: false,
+                    is_local: false,
+                    permalink_url,
+                    artwork_url,
+                    track_count,
+                    tracks,
+                },
+                source,
+                subtitle,
+            });
+        }
+    }
+    out
 }
 
 fn fnv1a_64(s: &str) -> u64 {
@@ -366,14 +586,18 @@ fn build_taste_stations(
                 creator_id: seed.artist_id,
                 is_album: false,
                 is_local: false,
+                permalink_url: Some(format!(
+                    "https://soundcloud.com/discover/sets/track-stations:{}",
+                    seed.id
+                )),
                 artwork_url: seed.artwork_url.clone(),
-                track_count: 0,
+                track_count: 50,
                 tracks: Vec::new(),
             },
             source: RecommendedPlaylistSource::TrackStation {
                 seed_track_id: seed.id,
             },
-            subtitle: Some(format!("Station · {}", seed.artist)),
+            subtitle: Some(format!("Track station · {}", seed.artist)),
         });
     }
 
@@ -429,20 +653,24 @@ fn build_taste_stations(
         out.push(RecommendedPlaylist {
             playlist: Playlist {
                 id,
-                title: format!("{} Mix", artist.name),
+                title: format!("{} Radio", artist.name),
                 creator: artist.name.clone(),
                 creator_id: Some(artist.id),
                 is_album: false,
                 is_local: false,
+                permalink_url: Some(format!(
+                    "https://soundcloud.com/discover/sets/artist-stations:{}",
+                    artist.id
+                )),
                 artwork_url: artist.artwork_url,
-                track_count: 0,
+                track_count: 50,
                 tracks: Vec::new(),
             },
             source: RecommendedPlaylistSource::ArtistMix {
                 artist_id: artist.id,
                 seed_track_id: artist.seed_track_id,
             },
-            subtitle: Some(format!("More like {}", artist.name)),
+            subtitle: Some(format!("Artist station · {}", artist.name)),
         });
     }
 
@@ -517,7 +745,21 @@ impl SoundCloudClient {
             input.refresh_step,
         );
 
-        let playlists = build_taste_stations(
+        let mut playlists = Vec::with_capacity(MAX_REC_PLAYLISTS);
+
+        // When signed in with a direct token, also pull SoundCloud's own personalized
+        // `/mixed-selections` (Daily Drops, Weekly Wave, Mixed for you).
+        if self.has_direct_token().await && input.focus_track.is_none() && !input.recent_only {
+            let url = format!("{SC_API_V2}/mixed-selections?variant_ids=&limit=12");
+            if let Ok(resp) = self
+                .api_request_json::<MixedSelectionsResponse>(Method::GET, &url)
+                .await
+            {
+                playlists.extend(parse_personalized_mixed_selections(resp, 8));
+            }
+        }
+
+        let taste_stations = build_taste_stations(
             &seeds,
             &input.recent_tracks,
             &input.liked_tracks,
@@ -526,6 +768,8 @@ impl SoundCloudClient {
         );
 
         if seeds.is_empty() {
+            playlists.extend(taste_stations);
+            playlists.truncate(MAX_REC_PLAYLISTS);
             return Ok(RecommendationsData {
                 playlists,
                 tracks: Vec::new(),
@@ -578,7 +822,7 @@ impl SoundCloudClient {
             }
         }
 
-        if related_lists.is_empty() && playlists.is_empty() {
+        if related_lists.is_empty() && playlists.is_empty() && taste_stations.is_empty() {
             return Err(last_err.unwrap_or_else(|| "Could not load recommendations".to_string()));
         }
 
@@ -611,6 +855,74 @@ impl SoundCloudClient {
 
         self.hydrate_stub_or_preview_tracks(&mut tracks).await;
 
+        // Synthesize cookie-free "Daily Mix" & "Discovery Mix" cards right at the front of
+        // Made for you (when official `/mixed-selections` weren't already loaded).
+        if playlists.is_empty() && tracks.len() >= 6 && input.focus_track.is_none() {
+            let daily_tracks: Vec<Track> = tracks.iter().take(25).cloned().collect();
+            let daily_art = daily_tracks
+                .iter()
+                .find_map(|t| t.artwork_url.clone())
+                .or_else(|| seeds.first().and_then(|s| s.artwork_url.clone()));
+            let daily_artists: Vec<&str> = seeds
+                .iter()
+                .map(|s| s.artist.as_str())
+                .filter(|a| !a.is_empty() && *a != "Unknown Artist")
+                .take(2)
+                .collect();
+            let daily_sub = if !daily_artists.is_empty() {
+                format!("Made for you · {}", daily_artists.join(", "))
+            } else {
+                "Made for you · Fresh picks".to_string()
+            };
+            playlists.push(RecommendedPlaylist {
+                playlist: Playlist {
+                    id: synthetic_station_id("made-for-you:daily-mix-1"),
+                    title: "Daily Mix 1".to_string(),
+                    creator: "Made for you".to_string(),
+                    creator_id: None,
+                    is_album: false,
+                    is_local: false,
+                    permalink_url: None,
+                    artwork_url: daily_art,
+                    track_count: daily_tracks.len(),
+                    tracks: daily_tracks,
+                },
+                source: RecommendedPlaylistSource::CuratedMix,
+                subtitle: Some(daily_sub),
+            });
+
+            if tracks.len() >= 18 {
+                let disc_tracks: Vec<Track> = tracks.iter().skip(10).take(25).cloned().collect();
+                let disc_art = disc_tracks.iter().find_map(|t| t.artwork_url.clone());
+                playlists.push(RecommendedPlaylist {
+                    playlist: Playlist {
+                        id: synthetic_station_id("made-for-you:discovery-mix"),
+                        title: "Discovery Mix".to_string(),
+                        creator: "Made for you".to_string(),
+                        creator_id: None,
+                        is_album: false,
+                        is_local: false,
+                        permalink_url: None,
+                        artwork_url: disc_art,
+                        track_count: disc_tracks.len(),
+                        tracks: disc_tracks,
+                    },
+                    source: RecommendedPlaylistSource::CuratedMix,
+                    subtitle: Some("New tracks matched to your taste".to_string()),
+                });
+            }
+        }
+
+        let mut seen_pl_ids: HashSet<u64> = playlists.iter().map(|p| p.playlist.id).collect();
+        for st in taste_stations {
+            if playlists.len() >= MAX_REC_PLAYLISTS {
+                break;
+            }
+            if seen_pl_ids.insert(st.playlist.id) {
+                playlists.push(st);
+            }
+        }
+
         let basis_label =
             format_basis_label(&seeds, input.focus_track.as_ref(), input.recent_only);
 
@@ -639,14 +951,99 @@ impl SoundCloudClient {
         Ok(tracks)
     }
 
-    /// Resolves full hydrated tracks for a generated Track Station or Artist Mix card.
+    /// Fetches an official SoundCloud Discover system playlist (`/system-playlists/{urn}`)
+    /// and batch-hydrates any stub track entries — works via public `client_id` with zero cookies.
+    async fn fetch_system_playlist_tracks(&self, urn: &str) -> Result<Vec<Track>, String> {
+        let encoded_urn = urlencoding::encode(urn);
+        let url = format!("{SC_API_V2}/system-playlists/{encoded_urn}?access=playable,preview,blocked");
+        let resp: SystemPlaylistResponse = self.api_request_json(Method::GET, &url).await?;
+
+        let ordered_ids: Vec<u64> = resp.tracks.iter().map(|t| t.id).collect();
+        let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
+        let mut missing_ids = Vec::new();
+        for raw in resp.tracks {
+            let id = raw.id;
+            if let Some(t) = map_raw_track(raw, false) {
+                by_id.insert(id, t);
+            } else if id > 0 {
+                missing_ids.push(id);
+            }
+        }
+        for chunk in missing_ids.chunks(50) {
+            let ids_csv = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let batch_url =
+                format!("{SC_API_V2}/tracks?ids={ids_csv}&access=playable,preview,blocked");
+            if let Ok(hydrated) = self
+                .api_request_json::<Vec<RawTrackDto>>(Method::GET, &batch_url)
+                .await
+            {
+                for item in hydrated {
+                    let id = item.id;
+                    if let Some(t) = map_raw_track(item, false) {
+                        by_id.insert(id, t);
+                    }
+                }
+            }
+        }
+        let mut tracks: Vec<Track> = ordered_ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect();
+        self.hydrate_stub_or_preview_tracks(&mut tracks).await;
+        Ok(tracks)
+    }
+
+    /// Resolves full hydrated tracks for a Made for you mix, official SoundCloud system
+    /// playlist, Track Station, or Artist Station card.
     pub async fn fetch_recommended_playlist_tracks(
         &self,
+        playlist_id: u64,
         source: &RecommendedPlaylistSource,
     ) -> Result<Vec<Track>, String> {
-        match *source {
+        match source {
+            RecommendedPlaylistSource::CuratedMix => {
+                Err("Mix tracks are already loaded".to_string())
+            }
+            RecommendedPlaylistSource::SoundCloudPlaylist => {
+                self.fetch_playlist_tracks(playlist_id).await
+            }
+            RecommendedPlaylistSource::SystemPlaylist {
+                urn,
+                fallback_track_id,
+                fallback_artist_id,
+            } => {
+                if let Ok(tracks) = self.fetch_system_playlist_tracks(urn).await {
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                if let Some(tid) = *fallback_track_id {
+                    let tracks = self.fetch_related_tracks_flat(tid, 35).await?;
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                if let Some(aid) = *fallback_artist_id {
+                    let tracks = self.fetch_user_top_tracks(aid).await?;
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                Err("Could not load tracks for this SoundCloud mix".to_string())
+            }
             RecommendedPlaylistSource::TrackStation { seed_track_id } => {
-                let tracks = self.fetch_related_tracks_flat(seed_track_id, 35).await?;
+                // Prefer SoundCloud's official 50-track Discover track-station (works cookie-free).
+                let urn = format!("soundcloud:system-playlists:track-stations:{seed_track_id}");
+                if let Ok(tracks) = self.fetch_system_playlist_tracks(&urn).await {
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                let tracks = self.fetch_related_tracks_flat(*seed_track_id, 35).await?;
                 if tracks.is_empty() {
                     return Err("No related tracks found for this station".to_string());
                 }
@@ -656,9 +1053,16 @@ impl SoundCloudClient {
                 artist_id,
                 seed_track_id,
             } => {
+                // Prefer SoundCloud's official 50-track Discover artist-station (works cookie-free).
+                let urn = format!("soundcloud:system-playlists:artist-stations:{artist_id}");
+                if let Ok(tracks) = self.fetch_system_playlist_tracks(&urn).await {
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
                 let (top_res, rel_res) = tokio::join!(
-                    self.fetch_user_top_tracks(artist_id),
-                    self.fetch_related_tracks_flat(seed_track_id, 24),
+                    self.fetch_user_top_tracks(*artist_id),
+                    self.fetch_related_tracks_flat(*seed_track_id, 24),
                 );
                 let top = top_res.unwrap_or_default();
                 let rel = rel_res.unwrap_or_default();
@@ -825,5 +1229,45 @@ mod tests {
             s.source,
             RecommendedPlaylistSource::ArtistMix { artist_id: 1, .. }
         )));
+        assert!(stations.iter().all(|s| s
+            .playlist
+            .share_url()
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://soundcloud.com/discover/sets/"))));
+    }
+
+    #[test]
+    fn mixed_selections_keeps_personalized_made_for_you_and_rejects_generic_charts() {
+        let json = r#"{
+            "collection": [
+                {
+                    "title": "Charts: Top 50",
+                    "items": {"collection": [{"id": 1, "title": "Global Top 50"}]}
+                },
+                {
+                    "title": "Mixed for you",
+                    "items": {"collection": [
+                        {
+                            "urn": "soundcloud:system-playlists:personalized-tracks::99:0",
+                            "title": "Daily Drops",
+                            "permalink_url": "https://soundcloud.com/discover/sets/personalized-tracks::99:0",
+                            "track_count": 30
+                        }
+                    ]}
+                }
+            ]
+        }"#;
+        let resp: MixedSelectionsResponse = serde_json::from_str(json).unwrap();
+        let mixes = parse_personalized_mixed_selections(resp, 8);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(mixes[0].playlist.title, "Daily Drops");
+        assert!(matches!(
+            mixes[0].source,
+            RecommendedPlaylistSource::SystemPlaylist { .. }
+        ));
+        assert_eq!(
+            mixes[0].playlist.share_url().as_deref(),
+            Some("https://soundcloud.com/discover/sets/personalized-tracks::99:0")
+        );
     }
 }

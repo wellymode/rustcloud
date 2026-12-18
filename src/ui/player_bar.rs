@@ -24,6 +24,7 @@ pub struct PlayerBarAction {
     pub cycle_repeat: bool,
     pub seek_to: Option<f64>,
     pub toggle_like: bool,
+    pub copy_link: bool,
     pub add_to_playlist: bool,
     pub open_artist: Option<u64>,
     pub toggle_lyrics: bool,
@@ -64,6 +65,7 @@ pub fn show_player_bar(
         cycle_repeat: false,
         seek_to: None,
         toggle_like: false,
+        copy_link: false,
         add_to_playlist: false,
         open_artist: None,
         toggle_lyrics: false,
@@ -87,7 +89,7 @@ pub fn show_player_bar(
     );
     let w = body.width();
     let col_gap = BAR_PAD;
-    let left_w = (w * 0.28).clamp(160.0, 296.0);
+    let left_w = (w * 0.29).clamp(160.0, 324.0);
     let right_w = (w * 0.28).clamp(168.0, 296.0);
 
     let left_rect = Rect::from_min_size(body.left_top(), vec2(left_w, body.height()));
@@ -115,8 +117,15 @@ pub fn show_player_bar(
             ui.add_space(12.0);
 
             let show_pl_btn = current_track.is_some() && left_rect.width() >= 220.0;
+            let show_link_btn = current_track
+                .and_then(|t| t.share_url())
+                .is_some()
+                && left_rect.width() >= 256.0;
             let btns_reserve = if current_track.is_some() {
-                (if can_like { 32.0 } else { 0.0 }) + (if show_pl_btn { 32.0 } else { 0.0 }) + 4.0
+                (if can_like { 32.0 } else { 0.0 })
+                    + (if show_pl_btn { 32.0 } else { 0.0 })
+                    + (if show_link_btn { 32.0 } else { 0.0 })
+                    + 4.0
             } else {
                 0.0
             };
@@ -208,6 +217,23 @@ pub fn show_player_bar(
                     .clicked()
                     {
                         act.add_to_playlist = true;
+                    }
+                }
+
+                if show_link_btn {
+                    ui.add_space(4.0);
+                    if ghost_icon_btn(
+                        ui,
+                        vec2(28.0, 28.0),
+                        false,
+                        false,
+                        "Copy link",
+                        pal,
+                        |p, c, col| icons::draw_link(p, c, 5.6, col),
+                    )
+                    .clicked()
+                    {
+                        act.copy_link = true;
                     }
                 }
             } else if let Some(pending) = loading_track {
@@ -459,7 +485,7 @@ pub fn show_player_bar(
             .max_rect(right_rect)
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
 
             let vol_w = if right_rect.width() < 220.0 { 64.0 } else { 80.0 };
             let (vol_rect, vol_resp) =

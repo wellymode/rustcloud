@@ -57,7 +57,7 @@ pub fn show_equalizer_body(
             res.commit_config = true;
         }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         let ag = ui
             .painter()
@@ -93,7 +93,7 @@ pub fn show_equalizer_body(
     // ── Built-in Presets (from MotlySCL) ─────────────────────────────────────
     let cur_preset = preset_name(gains);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (name, preset_gains) in PRESETS {
             let selected = cur_preset == Some(name) && (*enabled || name == "Flat");
             if eq_preset_chip(ui, (id_salt, "preset", name), name, selected, pal).clicked() {

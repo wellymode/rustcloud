@@ -55,6 +55,17 @@ pub struct Track {
     pub created_at: Option<String>,
 }
 
+impl Track {
+    /// Returns the public SoundCloud web URL for sharing/copying.
+    pub fn share_url(&self) -> Option<String> {
+        self.permalink_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+}
+
 /// Single entry in the signed-in user's Following feed (upload or repost).
 #[derive(Debug, Clone)]
 pub struct FeedItem {
@@ -90,9 +101,25 @@ pub struct Playlist {
     pub is_album: bool,
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default)]
+    pub permalink_url: Option<String>,
     pub artwork_url: Option<String>,
     pub track_count: usize,
     pub tracks: Vec<Track>,
+}
+
+impl Playlist {
+    /// Returns the SoundCloud web URL for sharing/copying (absent on local-only playlists).
+    pub fn share_url(&self) -> Option<String> {
+        if self.is_local {
+            return None;
+        }
+        self.permalink_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
 }
 
 /// Sub-view inside the personalized For You tab.
@@ -103,12 +130,24 @@ pub enum ForYouTab {
     RecentlyPlayed,
 }
 
-/// How a taste-generated station or mix card resolves its tracks on click/play.
+/// How a recommended mix or station card resolves its tracks on click/play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecommendedPlaylistSource {
-    /// Track radio built from `/tracks/{seed_track_id}/related`.
+    /// Official SoundCloud Discover system playlist (`/system-playlists/{urn}`),
+    /// e.g. `soundcloud:system-playlists:artist-stations:{id}` or `track-stations:{id}`
+    /// or personalized `/mixed-selections` system mixes.
+    SystemPlaylist {
+        urn: String,
+        fallback_track_id: Option<u64>,
+        fallback_artist_id: Option<u64>,
+    },
+    /// Regular SoundCloud playlist (`/playlists/{id}`).
+    SoundCloudPlaylist,
+    /// Pre-built Made-for-you mix (already populated with tracks).
+    CuratedMix,
+    /// Track radio built from official `track-stations` with `/tracks/{seed}/related` fallback.
     TrackStation { seed_track_id: u64 },
-    /// Artist mix built from artist top tracks interleaved with `/tracks/{seed_track_id}/related`.
+    /// Artist mix built from official `artist-stations` with artist top tracks + related fallback.
     ArtistMix {
         artist_id: u64,
         seed_track_id: u64,
@@ -394,11 +433,28 @@ pub enum AppEvent {
         playlist_id: u64,
         tracks: Vec<Track>,
     },
+    CloudPlaylistTrackToggled {
+        playlist_id: u64,
+        playlist_title: String,
+        tracks: Vec<Track>,
+        added: bool,
+    },
     CloudPlaylistUpdateFailed {
         playlist_id: u64,
-        revert_tracks: Vec<Track>,
+        revert_tracks: Option<Vec<Track>>,
         error: String,
     },
+    CloudPlaylistRenamed {
+        playlist_id: u64,
+        title: String,
+    },
+    CloudPlaylistRenameFailed {
+        playlist_id: u64,
+        revert_title: String,
+        error: String,
+    },
+    CloudPlaylistDeleted(u64),
+    CloudPlaylistDeleteFailed(String),
     LikeToggleFailed {
         track_id: u64,
         revert_to: bool,

@@ -44,13 +44,12 @@ use crate::models::{
     StreamQuality, Track, User, UserProfile,
 };
 use crate::platform::{
-    apply_dark_mode_chrome, set_window_backdrop_blur, should_enable_backdrop_blur, NativeApp,
-    TrayAction, TrayController,
+    apply_dark_mode_chrome, resolve_backdrop_mode, set_window_backdrop_mode, NativeApp,
+    TrayAction, TrayController, WindowBackdropMode,
 };
 use crate::playlists::{
-    create_local_playlist, load_local_playlists, move_track, remove_track_at,
-    resolve_local_playlists_path, save_local_playlists, sync_playlist_derived_fields,
-    toggle_track_in_playlist,
+    load_local_playlists, move_track, remove_track_at, resolve_local_playlists_path,
+    save_local_playlists, sync_playlist_derived_fields, toggle_track_in_playlist,
 };
 use crate::ui::player_bar::PLAYER_BAR_HEIGHT;
 use crate::ui::theme::{
@@ -180,6 +179,7 @@ pub struct RustCloudApp {
     pub playlist_tracks_loading: bool,
     pub new_playlist_open: bool,
     pub new_playlist_name: String,
+    pub new_playlist_public: bool,
     pub rename_playlist_open: bool,
     pub rename_playlist_name: String,
     pub delete_playlist_confirm: bool,
@@ -231,7 +231,7 @@ pub struct RustCloudApp {
     current_tint: Color32,
     last_applied_palette: Palette,
     window_hwnd: Option<isize>,
-    backdrop_blur_active: bool,
+    backdrop_mode: WindowBackdropMode,
     last_winit_blur: bool,
 }
 
@@ -303,15 +303,16 @@ impl RustCloudApp {
         );
 
         let hwnd = extract_hwnd(window);
-        let backdrop_blur_active = should_enable_backdrop_blur(cfg.window_opacity);
+        let backdrop_mode = resolve_backdrop_mode(cfg.window_opacity, cfg.backdrop_blur);
         if let Some(h) = hwnd {
-            if backdrop_blur_active {
-                set_window_backdrop_blur(h, true);
+            if backdrop_mode != WindowBackdropMode::Opaque {
+                set_window_backdrop_mode(h, backdrop_mode);
             } else {
                 apply_dark_mode_chrome(h);
             }
         }
-        window.set_blur(backdrop_blur_active);
+        let winit_blur = backdrop_mode == WindowBackdropMode::FrostedBlur;
+        window.set_blur(winit_blur);
         let hwnd_ptr = hwnd.map(|h| h as *mut std::ffi::c_void);
         let media = MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         let tray = TrayController::init(hwnd, tray_tx, window_hidden.clone(), wake_tray);
@@ -446,6 +447,7 @@ impl RustCloudApp {
             playlist_tracks_loading: false,
             new_playlist_open: false,
             new_playlist_name: String::new(),
+            new_playlist_public: false,
             rename_playlist_open: false,
             rename_playlist_name: String::new(),
             delete_playlist_confirm: false,
@@ -487,8 +489,8 @@ impl RustCloudApp {
             current_tint: Color32::BLACK,
             last_applied_palette: init_palette,
             window_hwnd: hwnd,
-            backdrop_blur_active,
-            last_winit_blur: backdrop_blur_active,
+            backdrop_mode,
+            last_winit_blur: winit_blur,
         };
 
         if app.cfg.oauth_token.is_some() || app.cfg.oauth_session_id.is_some() {
@@ -516,23 +518,46 @@ impl RustCloudApp {
         let _ = self.cfg.save_to(&self.cfg_path);
     }
 
+    fn sync_backdrop_mode(&mut self) {
+        let next_mode = resolve_backdrop_mode(self.cfg.window_opacity, self.cfg.backdrop_blur);
+        if next_mode != self.backdrop_mode {
+            self.backdrop_mode = next_mode;
+            if let Some(hwnd) = self.window_hwnd {
+                set_window_backdrop_mode(hwnd, next_mode);
+            }
+        }
+    }
+
     pub fn apply_window_opacity(&mut self, opacity: f32, save: bool) {
         let clamped = opacity.clamp(MIN_WINDOW_OPACITY, 1.0);
         self.cfg.window_opacity = clamped;
-        let want_blur = should_enable_backdrop_blur(clamped);
-        if want_blur != self.backdrop_blur_active {
-            self.backdrop_blur_active = want_blur;
-            if let Some(hwnd) = self.window_hwnd {
-                set_window_backdrop_blur(hwnd, want_blur);
-            }
-        }
+        self.sync_backdrop_mode();
         if save {
             self.save_config();
         }
     }
 
-    pub fn has_direct_token(&self) -> bool {
-        self.cfg.oauth_token.is_some()
+    pub fn set_backdrop_blur(&mut self, enabled: bool) {
+        self.cfg.backdrop_blur = enabled;
+        self.sync_backdrop_mode();
+        self.save_config();
+    }
+
+    pub fn copy_link(&mut self, ctx: &egui::Context, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        ctx.copy_text(trimmed.to_string());
+        self.push_info("Link copied");
+    }
+
+    pub fn is_owned_cloud_playlist(&self, pl: &Playlist) -> bool {
+        !pl.is_local
+            && self
+                .user
+                .as_ref()
+                .is_some_and(|u| pl.creator_id == Some(u.id))
     }
 
     pub fn cached_disk_usage(&mut self) -> (u64, usize) {
@@ -1277,7 +1302,10 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_recommended_playlist_tracks(&source).await {
+            match client
+                .fetch_recommended_playlist_tracks(playlist_id, &source)
+                .await
+            {
                 Ok(tracks) => {
                     let _ = tx.send(AppEvent::RecommendedPlaylistTracksLoaded {
                         gen,
@@ -1403,23 +1431,47 @@ impl RustCloudApp {
         }
     }
 
-    pub fn create_new_local_playlist(&mut self, title: &str, tracks: Vec<Track>) -> u64 {
-        let pl = create_local_playlist(&self.local_playlists, title, tracks);
-        let id = pl.id;
-        let name = pl.title.clone();
-        self.local_playlists.insert(0, pl);
-        self.persist_local_playlists();
-        self.push_info(format!("Created playlist: {name}"));
-        id
+    pub fn create_cloud_playlist(&mut self, title: &str, is_public: bool, tracks: Vec<Track>) {
+        if self.playlist_exporting {
+            return;
+        }
+        if self.user.is_none() {
+            self.push_error("Sign in to create SoundCloud playlists");
+            return;
+        }
+        let clean_title = title.trim().to_string();
+        if clean_title.is_empty() {
+            return;
+        }
+        let sharing = if is_public { "public" } else { "private" };
+        let track_ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+        self.playlist_exporting = true;
+        self.push_info(format!("Creating playlist {clean_title}..."));
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            match client
+                .create_soundcloud_playlist(&clean_title, sharing, &track_ids)
+                .await
+            {
+                Ok(mut created) => {
+                    if created.tracks.is_empty() && !tracks.is_empty() {
+                        created.tracks = tracks;
+                        sync_playlist_derived_fields(&mut created);
+                    }
+                    let _ = tx.send(AppEvent::CloudPlaylistCreated(created));
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::CloudPlaylistCreateFailed(err));
+                }
+            }
+            wake();
+        });
     }
 
-    pub fn duplicate_playlist_to_local(&mut self, title: &str, tracks: Vec<Track>) {
-        let id = self.create_new_local_playlist(title, tracks);
-        self.nav_tab = NavTab::Playlists;
-        self.open_playlist(id);
-    }
-
-    pub fn rename_local_playlist(&mut self, playlist_id: u64, new_title: &str) {
+    pub fn rename_playlist(&mut self, playlist_id: u64, new_title: &str) {
         let clean = new_title.trim();
         if clean.is_empty() {
             return;
@@ -1428,23 +1480,84 @@ impl RustCloudApp {
             pl.title = clean.to_string();
             self.persist_local_playlists();
             self.push_info(format!("Renamed to {clean}"));
+            return;
+        }
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            let prev_title = pl.title.clone();
+            pl.title = clean.to_string();
+            let title_owned = clean.to_string();
+            let client = self.client.clone();
+            let tx = self.event_tx.clone();
+            let wake = self.wake_ui.clone();
+            self.rt.spawn(async move {
+                match client
+                    .rename_soundcloud_playlist(playlist_id, &title_owned)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistRenamed {
+                            playlist_id,
+                            title: title_owned,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistRenameFailed {
+                            playlist_id,
+                            revert_title: prev_title,
+                            error,
+                        });
+                    }
+                }
+                wake();
+            });
         }
     }
 
-    pub fn delete_local_playlist(&mut self, playlist_id: u64) {
+    pub fn delete_playlist(&mut self, playlist_id: u64) {
         let before = self.local_playlists.len();
         self.local_playlists.retain(|p| p.id != playlist_id);
         if self.local_playlists.len() != before {
             self.persist_local_playlists();
             self.close_playlist_detail();
             self.push_info("Playlist deleted");
+            return;
+        }
+        if self.playlists.iter().any(|p| p.id == playlist_id) {
+            self.push_info("Deleting playlist...");
+            let client = self.client.clone();
+            let tx = self.event_tx.clone();
+            let wake = self.wake_ui.clone();
+            self.rt.spawn(async move {
+                match client.delete_soundcloud_playlist(playlist_id).await {
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistDeleted(playlist_id));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistDeleteFailed(err));
+                    }
+                }
+                wake();
+            });
         }
     }
 
-    pub fn move_local_playlist_track(&mut self, playlist_id: u64, idx: usize, delta: isize) {
+    pub fn move_playlist_track(&mut self, playlist_id: u64, idx: usize, delta: isize) {
         if let Some(pl) = self.local_playlists.iter_mut().find(|p| p.id == playlist_id) {
             if move_track(pl, idx, delta) {
                 self.persist_local_playlists();
+            }
+            return;
+        }
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            if pl.tracks.len() < pl.track_count {
+                self.push_error("Wait for full playlist tracks to finish loading first");
+                return;
+            }
+            let prev = pl.tracks.clone();
+            if move_track(pl, idx, delta) {
+                let new_ids: Vec<u64> = pl.tracks.iter().map(|t| t.id).collect();
+                let new_tracks = pl.tracks.clone();
+                self.sync_cloud_playlist_tracks(playlist_id, new_ids, new_tracks, prev);
             }
         }
     }
@@ -1476,6 +1589,9 @@ impl RustCloudApp {
         self.playlist_picker_track = Some(track);
         self.playlist_picker_new_name.clear();
         self.playlist_picker_opened_this_frame = true;
+        if self.user.is_some() && self.playlists.is_empty() && !self.playlists_loading {
+            self.load_playlists();
+        }
     }
 
     pub fn toggle_track_in_any_playlist(&mut self, playlist_id: u64, track: Track) {
@@ -1490,22 +1606,37 @@ impl RustCloudApp {
             }
             return;
         }
-        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
-            if pl.tracks.len() < pl.track_count {
-                self.push_error("Open this SoundCloud playlist once before editing it");
-                return;
-            }
+        if let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id).cloned() {
             let title = pl.title.clone();
-            let prev = pl.tracks.clone();
-            let added = toggle_track_in_playlist(pl, track);
-            let new_ids: Vec<u64> = pl.tracks.iter().map(|t| t.id).collect();
-            let new_tracks = pl.tracks.clone();
-            if added {
-                self.push_info(format!("Syncing add to {title}..."));
-            } else {
-                self.push_info(format!("Syncing removal from {title}..."));
-            }
-            self.sync_cloud_playlist_tracks(playlist_id, new_ids, new_tracks, prev);
+            let cached_tracks = pl.tracks;
+            let expected_count = pl.track_count;
+            self.push_info(format!("Syncing {title}..."));
+            let client = self.client.clone();
+            let tx = self.event_tx.clone();
+            let wake = self.wake_ui.clone();
+            self.rt.spawn(async move {
+                match client
+                    .toggle_track_in_cloud_playlist(playlist_id, cached_tracks, expected_count, track)
+                    .await
+                {
+                    Ok((tracks, added)) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistTrackToggled {
+                            playlist_id,
+                            playlist_title: title,
+                            tracks,
+                            added,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(AppEvent::CloudPlaylistUpdateFailed {
+                            playlist_id,
+                            revert_tracks: None,
+                            error,
+                        });
+                    }
+                }
+                wake();
+            });
         }
     }
 
@@ -1533,7 +1664,7 @@ impl RustCloudApp {
                 Err(error) => {
                     let _ = tx.send(AppEvent::CloudPlaylistUpdateFailed {
                         playlist_id,
-                        revert_tracks,
+                        revert_tracks: Some(revert_tracks),
                         error,
                     });
                 }
@@ -1543,37 +1674,16 @@ impl RustCloudApp {
     }
 
     pub fn export_local_playlist_to_soundcloud(&mut self, playlist_id: u64) {
-        if self.playlist_exporting || !self.has_direct_token() {
+        if self.playlist_exporting || self.user.is_none() {
             return;
         }
-        let Some(pl) = self.local_playlists.iter().find(|p| p.id == playlist_id) else {
+        let Some(pl) = self.local_playlists.iter().find(|p| p.id == playlist_id).cloned() else {
             return;
         };
         if pl.tracks.is_empty() {
             return;
         }
-        let title = pl.title.clone();
-        let track_ids: Vec<u64> = pl.tracks.iter().map(|t| t.id).collect();
-        self.playlist_exporting = true;
-        self.push_info(format!("Exporting {title} to SoundCloud..."));
-
-        let client = self.client.clone();
-        let tx = self.event_tx.clone();
-        let wake = self.wake_ui.clone();
-        self.rt.spawn(async move {
-            match client
-                .create_soundcloud_playlist(&title, "private", &track_ids)
-                .await
-            {
-                Ok(created) => {
-                    let _ = tx.send(AppEvent::CloudPlaylistCreated(created));
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::CloudPlaylistCreateFailed(err));
-                }
-            }
-            wake();
-        });
+        self.create_cloud_playlist(&pl.title, false, pl.tracks);
     }
 
     pub fn open_playlist(&mut self, playlist_id: u64) {
@@ -2571,24 +2681,54 @@ impl RustCloudApp {
                     self.playlist_tracks_loading = false;
                     self.push_error(format!("Playlist error: {err}"));
                 }
-                AppEvent::CloudPlaylistCreated(pl) => {
+                AppEvent::CloudPlaylistCreated(mut pl) => {
                     self.playlist_exporting = false;
+                    if pl.creator_id.is_none() {
+                        pl.creator_id = self.user.as_ref().map(|u| u.id);
+                    }
+                    if pl.creator == "Unknown" {
+                        if let Some(ref u) = self.user {
+                            pl.creator = u.username.clone();
+                        }
+                    }
                     let title = pl.title.clone();
+                    let new_id = pl.id;
                     self.playlists.retain(|p| p.id != pl.id);
                     self.playlists.insert(0, pl);
-                    self.push_info(format!("Exported to SoundCloud: {title}"));
+                    if self.nav_tab == NavTab::Playlists && self.selected_playlist_id.is_none() {
+                        self.selected_playlist_id = Some(new_id);
+                    }
+                    self.push_info(format!("Saved to SoundCloud: {title}"));
                 }
                 AppEvent::CloudPlaylistCreateFailed(err) => {
                     self.playlist_exporting = false;
-                    self.push_error(format!("Export failed: {err}"));
+                    self.push_error(format!("Playlist creation failed: {err}"));
                 }
                 AppEvent::CloudPlaylistTracksUpdated {
                     playlist_id,
-                    tracks,
+                    mut tracks,
                 } => {
+                    self.stamp_known_likes(&mut tracks);
                     if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
                         pl.tracks = tracks;
                         sync_playlist_derived_fields(pl);
+                    }
+                }
+                AppEvent::CloudPlaylistTrackToggled {
+                    playlist_id,
+                    playlist_title,
+                    mut tracks,
+                    added,
+                } => {
+                    self.stamp_known_likes(&mut tracks);
+                    if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        pl.tracks = tracks;
+                        sync_playlist_derived_fields(pl);
+                    }
+                    if added {
+                        self.push_info(format!("Added to {playlist_title}"));
+                    } else {
+                        self.push_info(format!("Removed from {playlist_title}"));
                     }
                 }
                 AppEvent::CloudPlaylistUpdateFailed {
@@ -2596,11 +2736,39 @@ impl RustCloudApp {
                     revert_tracks,
                     error,
                 } => {
-                    if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
-                        pl.tracks = revert_tracks;
-                        sync_playlist_derived_fields(pl);
+                    if let Some(prev) = revert_tracks {
+                        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                            pl.tracks = prev;
+                            sync_playlist_derived_fields(pl);
+                        }
                     }
                     self.push_error(format!("Playlist sync failed: {error}"));
+                }
+                AppEvent::CloudPlaylistRenamed { playlist_id, title } => {
+                    if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        pl.title = title.clone();
+                    }
+                    self.push_info(format!("Renamed to {title}"));
+                }
+                AppEvent::CloudPlaylistRenameFailed {
+                    playlist_id,
+                    revert_title,
+                    error,
+                } => {
+                    if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        pl.title = revert_title;
+                    }
+                    self.push_error(format!("Rename failed: {error}"));
+                }
+                AppEvent::CloudPlaylistDeleted(playlist_id) => {
+                    self.playlists.retain(|p| p.id != playlist_id);
+                    if self.selected_playlist_id == Some(playlist_id) {
+                        self.close_playlist_detail();
+                    }
+                    self.push_info("Playlist deleted from SoundCloud");
+                }
+                AppEvent::CloudPlaylistDeleteFailed(err) => {
+                    self.push_error(format!("Delete failed: {err}"));
                 }
                 AppEvent::LikeToggleFailed {
                     track_id,
@@ -3352,7 +3520,7 @@ impl RustCloudApp {
                     .fill(pal.bg_popover)
                     .corner_radius(RADIUS_CARD)
                     .stroke(Stroke::new(1.0_f32, pal.border_strong))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .inner_margin(egui::Margin::same(16))
                     .show(ui, |ui| {
                         ui.set_width(pop_w - 32.0);
                         ui.set_max_width(pop_w - 32.0);
@@ -3372,7 +3540,7 @@ impl RustCloudApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::ghost_icon_btn(
                                     ui,
-                                    vec2(26.0, 26.0),
+                                    vec2(28.0, 28.0),
                                     false,
                                     false,
                                     "Close (Esc)",
@@ -3386,7 +3554,7 @@ impl RustCloudApp {
                             });
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
 
                         let eq_res = equalizer::show_equalizer_body(
                             ui,
@@ -3423,9 +3591,8 @@ impl RustCloudApp {
             return;
         };
 
-        let pop_w = (ctx.content_rect().width() - 48.0).clamp(300.0, 384.0);
+        let pop_w = (ctx.content_rect().width() - 48.0).clamp(304.0, 384.0);
         let my_uid = self.user.as_ref().map(|u| u.id);
-        let allow_cloud_edit = self.has_direct_token();
 
         let mut toggle_pl_id: Option<u64> = None;
         let mut create_and_add: Option<String> = None;
@@ -3439,7 +3606,7 @@ impl RustCloudApp {
                     .fill(pal.bg_popover)
                     .corner_radius(RADIUS_CARD)
                     .stroke(Stroke::new(1.0_f32, pal.border_strong))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .inner_margin(egui::Margin::same(16))
                     .show(ui, |ui| {
                         ui.set_width(pop_w - 32.0);
                         ui.set_max_width(pop_w - 32.0);
@@ -3454,7 +3621,7 @@ impl RustCloudApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::ghost_icon_btn(
                                     ui,
-                                    vec2(26.0, 26.0),
+                                    vec2(28.0, 28.0),
                                     false,
                                     false,
                                     "Close (Esc)",
@@ -3468,59 +3635,55 @@ impl RustCloudApp {
                             });
                         });
 
-                        let meta_clip = Rect::from_min_size(
-                            ui.cursor().left_top(),
+                        let (meta_clip, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), 16.0),
+                            Sense::hover(),
                         );
-                        ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                        let mg = ui.painter().layout_no_wrap(
-                            format!("{} — {}", track.artist, track.title),
+                        widgets::paint_clipped_text(
+                            ui,
+                            meta_clip,
+                            &format!("{} — {}", track.artist, track.title),
                             regular(11.0),
                             TEXT_MUTED,
                         );
-                        ui.painter().with_clip_rect(meta_clip).galley(
-                            meta_clip.left_top(),
-                            mg,
-                            TEXT_MUTED,
-                        );
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
 
-                        // Build selectable list: all local playlists + owned SC playlists (when direct token active).
-                        let mut targets: Vec<(u64, String, usize, bool, bool)> = self
-                            .local_playlists
-                            .iter()
-                            .map(|p| {
-                                (
-                                    p.id,
-                                    p.title.clone(),
-                                    p.tracks.len(),
-                                    p.tracks.iter().any(|t| t.id == track.id),
-                                    true,
-                                )
-                            })
-                            .collect();
-                        if allow_cloud_edit {
-                            if let Some(uid) = my_uid {
-                                for p in &self.playlists {
-                                    // Only offer cloud PUT mutation when all tracks are loaded so we never truncate unhydrated stubs.
-                                    if p.creator_id == Some(uid) && p.tracks.len() >= p.track_count
-                                    {
-                                        targets.push((
-                                            p.id,
-                                            p.title.clone(),
-                                            p.tracks.len(),
-                                            p.tracks.iter().any(|t| t.id == track.id),
-                                            false,
-                                        ));
-                                    }
+                        // Cloud-first: show all owned SoundCloud playlists first, followed by any legacy local playlists.
+                        let mut targets: Vec<(u64, String, usize, bool, bool)> = Vec::new();
+                        if let Some(uid) = my_uid {
+                            for p in &self.playlists {
+                                if p.creator_id == Some(uid) {
+                                    targets.push((
+                                        p.id,
+                                        p.title.clone(),
+                                        p.tracks.len().max(p.track_count),
+                                        p.tracks.iter().any(|t| t.id == track.id),
+                                        false,
+                                    ));
                                 }
                             }
                         }
+                        for p in &self.local_playlists {
+                            targets.push((
+                                p.id,
+                                p.title.clone(),
+                                p.tracks.len(),
+                                p.tracks.iter().any(|t| t.id == track.id),
+                                true,
+                            ));
+                        }
 
                         if targets.is_empty() {
+                            let empty_msg = if self.user.is_none() {
+                                "Sign in to sync SoundCloud playlists"
+                            } else if self.playlists_loading {
+                                "Loading SoundCloud playlists..."
+                            } else {
+                                "No SoundCloud playlists yet — create one below"
+                            };
                             ui.label(
-                                RichText::new("No custom playlists yet — create one below")
+                                RichText::new(empty_msg)
                                     .font(regular(12.0))
                                     .color(TEXT_MUTED),
                             );
@@ -3533,7 +3696,7 @@ impl RustCloudApp {
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     for (pid, title, count, has_track, is_local) in targets {
                                         let (r, resp) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 34.0),
+                                            vec2(ui.available_width(), 36.0),
                                             Sense::click(),
                                         );
                                         if ui.is_rect_visible(r) {
@@ -3561,35 +3724,33 @@ impl RustCloudApp {
                                                 StrokeKind::Inside,
                                             );
 
-                                            let right_reserve = if has_track { 74.0 } else { 54.0 };
+                                            let right_reserve = if has_track { 76.0 } else { 56.0 };
                                             let title_clip = Rect::from_min_max(
-                                                pos2(r.left() + 10.0, r.top()),
-                                                pos2((r.right() - right_reserve).max(r.left() + 60.0), r.bottom()),
-                                            );
-                                            let tg = p.layout_no_wrap(
-                                                title,
-                                                regular(12.0),
-                                                if has_track { pal.accent } else { TEXT_PRIMARY },
-                                            );
-                                            p.with_clip_rect(title_clip).galley(
+                                                pos2(r.left() + 12.0, r.top()),
                                                 pos2(
-                                                    title_clip.left(),
-                                                    title_clip.center().y - tg.size().y * 0.5,
+                                                    (r.right() - right_reserve).max(r.left() + 60.0),
+                                                    r.bottom(),
                                                 ),
-                                                tg,
+                                            );
+                                            widgets::paint_clipped_text(
+                                                ui,
+                                                title_clip,
+                                                &title,
+                                                regular(12.0),
                                                 if has_track { pal.accent } else { TEXT_PRIMARY },
                                             );
 
                                             let meta_txt = if is_local {
-                                                format!("{count}")
+                                                format!("Local · {count}")
                                             } else {
-                                                format!("SC · {count}")
+                                                format!("{count}")
                                             };
+                                            let p = ui.painter();
                                             let mg = p.layout_no_wrap(meta_txt, mono(11.0), TEXT_MUTED);
                                             let meta_right = if has_track {
                                                 r.right() - 28.0
                                             } else {
-                                                r.right() - 10.0
+                                                r.right() - 12.0
                                             };
                                             p.galley(
                                                 pos2(
@@ -3616,41 +3777,47 @@ impl RustCloudApp {
                                 });
                         }
 
-                        ui.add_space(10.0);
-                        let (div_r, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 1.0),
-                            Sense::hover(),
-                        );
-                        ui.painter().line_segment(
-                            [pos2(div_r.left(), div_r.center().y), pos2(div_r.right(), div_r.center().y)],
-                            Stroke::new(1.0_f32, pal.border_subtle),
-                        );
-                        ui.add_space(10.0);
-
-                        // Quick inline create & add
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let input_w = (ui.available_width() - 84.0).max(120.0);
-                            let resp = widgets::styled_text_input(
-                                ui,
-                                "picker_new_playlist_input",
-                                &mut self.playlist_picker_new_name,
-                                "New playlist name",
-                                input_w,
-                                32.0,
-                                false,
-                                None,
-                                false,
-                                pal,
+                        if self.user.is_some() {
+                            ui.add_space(12.0);
+                            let (div_r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 1.0),
+                                Sense::hover(),
                             );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if widgets::ui_button(ui, "Create", true, false, 32.0, pal).clicked()
-                                || enter
-                            {
-                                create_and_add = Some(self.playlist_picker_new_name.clone());
-                            }
-                        });
+                            ui.painter().line_segment(
+                                [
+                                    pos2(div_r.left(), div_r.center().y),
+                                    pos2(div_r.right(), div_r.center().y),
+                                ],
+                                Stroke::new(1.0_f32, pal.border_subtle),
+                            );
+                            ui.add_space(12.0);
+
+                            // Quick inline create cloud SoundCloud playlist & add track
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let input_w = (ui.available_width() - 84.0).max(120.0);
+                                let resp = widgets::styled_text_input(
+                                    ui,
+                                    "picker_new_playlist_input",
+                                    &mut self.playlist_picker_new_name,
+                                    "New SoundCloud playlist",
+                                    input_w,
+                                    32.0,
+                                    false,
+                                    None,
+                                    false,
+                                    pal,
+                                );
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if widgets::ui_button(ui, "Create", true, false, 32.0, pal)
+                                    .clicked()
+                                    || enter
+                                {
+                                    create_and_add = Some(self.playlist_picker_new_name.clone());
+                                }
+                            });
+                        }
                     });
             });
 
@@ -3660,7 +3827,7 @@ impl RustCloudApp {
         if let Some(name) = create_and_add {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
-                self.create_new_local_playlist(trimmed, vec![track]);
+                self.create_cloud_playlist(trimmed, false, vec![track]);
                 self.playlist_picker_new_name.clear();
                 self.playlist_picker_track = None;
                 return;
@@ -3772,6 +3939,11 @@ impl NativeApp for RustCloudApp {
                 self.toggle_like(id, !liked);
             }
         }
+        if bar_action.copy_link {
+            if let Some(url) = self.current_track().and_then(|t| t.share_url()) {
+                self.copy_link(ctx, &url);
+            }
+        }
         if bar_action.add_to_playlist {
             if let Some(track) = self.current_track().cloned() {
                 self.open_playlist_picker(track);
@@ -3867,9 +4039,10 @@ impl NativeApp for RustCloudApp {
         // Frameless 8-way resize hit borders (must run after widgets so cursor wins at edges).
         Self::handle_resize_edges(ctx, window);
 
-        if self.last_winit_blur != self.backdrop_blur_active {
-            window.set_blur(self.backdrop_blur_active);
-            self.last_winit_blur = self.backdrop_blur_active;
+        let want_winit_blur = self.backdrop_mode == WindowBackdropMode::FrostedBlur;
+        if self.last_winit_blur != want_winit_blur {
+            window.set_blur(want_winit_blur);
+            self.last_winit_blur = want_winit_blur;
         }
 
         // Crisp 1px outer border framing the frameless black window against dark desktops.
@@ -3954,8 +4127,8 @@ impl NativeApp for RustCloudApp {
             tray.mark_shown();
         }
         if let Some(hwnd) = self.window_hwnd {
-            if self.backdrop_blur_active {
-                set_window_backdrop_blur(hwnd, true);
+            if self.backdrop_mode != WindowBackdropMode::Opaque {
+                set_window_backdrop_mode(hwnd, self.backdrop_mode);
             }
         }
     }

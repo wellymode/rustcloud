@@ -1,10 +1,32 @@
 //! Lightweight native Windows UI helpers (window restore/focus and DWM frosted-glass
 //! backdrop blur) with zero additional crates.
 
-/// Returns `true` when `window_opacity` enables translucent frosted-glass mode.
-pub fn should_enable_backdrop_blur(window_opacity: f32) -> bool {
+/// Native compositor state for the top-level window background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackdropMode {
+    /// 100% opaque window: no blur and no extended glass frame.
+    Opaque,
+    /// Translucent background without blur (per-pixel framebuffer alpha only).
+    TransparentOnly,
+    /// Translucent background with native frosted-glass blur (Win11 Acrylic / Win10 fallback).
+    FrostedBlur,
+}
+
+/// Returns `true` when `window_opacity` enables translucent background surfaces.
+pub fn is_translucent_opacity(window_opacity: f32) -> bool {
     window_opacity.is_finite()
         && window_opacity.clamp(crate::config::MIN_WINDOW_OPACITY, 1.0) < 0.995
+}
+
+/// Resolves the desired compositor backdrop mode from opacity and blur preference.
+pub fn resolve_backdrop_mode(window_opacity: f32, backdrop_blur: bool) -> WindowBackdropMode {
+    if !is_translucent_opacity(window_opacity) {
+        WindowBackdropMode::Opaque
+    } else if backdrop_blur {
+        WindowBackdropMode::FrostedBlur
+    } else {
+        WindowBackdropMode::TransparentOnly
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -26,6 +48,8 @@ mod win {
         SetForegroundWindow, SetWindowPos, ShowWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
     };
+
+    use super::WindowBackdropMode;
 
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_DISABLED: u32 = 0;
@@ -124,14 +148,18 @@ mod win {
         }
     }
 
-    /// Enables or disables native Windows DWM background blur behind transparent pixels.
+    /// Applies one of the 3 clean DWM window backdrop states (`Opaque`, `TransparentOnly`,
+    /// or `FrostedBlur`).
     ///
-    /// - On Windows 11 (22H2+, Build 22621+): uses the official `DWMWA_SYSTEMBACKDROP_TYPE`
-    ///   (`DWMSBT_TRANSIENTWINDOW` Desktop Acrylic) with `DwmExtendFrameIntoClientArea(-1)`
-    ///   for hardware-accelerated frosted glass with zero drag/resize lag.
-    /// - On Windows 10 / earlier Windows 11: falls back to `SetWindowCompositionAttribute`
-    ///   (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, then `ACCENT_ENABLE_BLURBEHIND`).
-    pub fn set_window_backdrop_blur(hwnd: isize, enabled: bool) {
+    /// - `FrostedBlur` on Windows 11 (22H2+, Build 22621+): uses official
+    ///   `DWMWA_SYSTEMBACKDROP_TYPE` (`DWMSBT_TRANSIENTWINDOW` Desktop Acrylic) with
+    ///   `DwmExtendFrameIntoClientArea(-1)` for smooth hardware-accelerated frosted glass.
+    /// - `FrostedBlur` on Windows 10 / earlier Windows 11: falls back to
+    ///   `SetWindowCompositionAttribute` (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, then
+    ///   `ACCENT_ENABLE_BLURBEHIND`).
+    /// - `TransparentOnly`: disables blur/backdrop while preserving per-pixel framebuffer alpha.
+    /// - `Opaque`: disables all backdrop blur and extended glass margins.
+    pub fn set_window_backdrop_mode(hwnd: isize, mode: WindowBackdropMode) {
         if hwnd == 0 {
             return;
         }
@@ -139,63 +167,76 @@ mod win {
             let h = hwnd as HWND;
             apply_dark_mode_chrome(hwnd);
 
-            if enabled {
-                // Clear winit's legacy empty-region DwmEnableBlurBehindWindow before applying
-                // Windows 11 system backdrop so DWM does not receive conflicting instructions.
-                set_legacy_transparent_region(h, false);
-                let full_glass = MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                };
-                let _ = DwmExtendFrameIntoClientArea(h, &full_glass);
+            let no_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
 
-                let backdrop = DWMSBT_TRANSIENTWINDOW;
-                let hr = DwmSetWindowAttribute(
-                    h,
-                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                    (&backdrop as *const i32).cast::<c_void>(),
-                    size_of::<i32>() as u32,
-                );
-
-                if hr < 0 {
-                    // Fallback for Windows 10 / Windows 11 < 22621.
-                    let no_margins = MARGINS {
-                        cxLeftWidth: 0,
-                        cxRightWidth: 0,
-                        cyTopHeight: 0,
-                        cyBottomHeight: 0,
+            match mode {
+                WindowBackdropMode::FrostedBlur => {
+                    // Clear winit's legacy empty-region DwmEnableBlurBehindWindow before applying
+                    // Windows 11 system backdrop so DWM does not receive conflicting instructions.
+                    set_legacy_transparent_region(h, false);
+                    let full_glass = MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
                     };
-                    let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
-                    set_legacy_transparent_region(h, true);
-                    if !set_composition_accent(
+                    let _ = DwmExtendFrameIntoClientArea(h, &full_glass);
+
+                    let backdrop = DWMSBT_TRANSIENTWINDOW;
+                    let hr = DwmSetWindowAttribute(
                         h,
-                        ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                        0,
-                        WIN10_ACRYLIC_MIN_TINT_ABGR,
-                    ) {
-                        let _ = set_composition_accent(h, ACCENT_ENABLE_BLURBEHIND, 0, 0);
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        (&backdrop as *const i32).cast::<c_void>(),
+                        size_of::<i32>() as u32,
+                    );
+
+                    if hr < 0 {
+                        // Fallback for Windows 10 / Windows 11 < 22621.
+                        let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
+                        set_legacy_transparent_region(h, true);
+                        if !set_composition_accent(
+                            h,
+                            ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                            0,
+                            WIN10_ACRYLIC_MIN_TINT_ABGR,
+                        ) {
+                            let _ = set_composition_accent(h, ACCENT_ENABLE_BLURBEHIND, 0, 0);
+                        }
                     }
                 }
-            } else {
-                let backdrop = DWMSBT_NONE;
-                let hr = DwmSetWindowAttribute(
-                    h,
-                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                    (&backdrop as *const i32).cast::<c_void>(),
-                    size_of::<i32>() as u32,
-                );
-                let no_margins = MARGINS {
-                    cxLeftWidth: 0,
-                    cxRightWidth: 0,
-                    cyTopHeight: 0,
-                    cyBottomHeight: 0,
-                };
-                let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
-                set_legacy_transparent_region(h, false);
-                if hr < 0 {
-                    let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
+                WindowBackdropMode::TransparentOnly => {
+                    let backdrop = DWMSBT_NONE;
+                    let hr = DwmSetWindowAttribute(
+                        h,
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        (&backdrop as *const i32).cast::<c_void>(),
+                        size_of::<i32>() as u32,
+                    );
+                    let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
+                    if hr < 0 {
+                        let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
+                    }
+                    // Restore empty-region blur-behind so WGL framebuffer alpha composites cleanly.
+                    set_legacy_transparent_region(h, true);
+                }
+                WindowBackdropMode::Opaque => {
+                    let backdrop = DWMSBT_NONE;
+                    let hr = DwmSetWindowAttribute(
+                        h,
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        (&backdrop as *const i32).cast::<c_void>(),
+                        size_of::<i32>() as u32,
+                    );
+                    let _ = DwmExtendFrameIntoClientArea(h, &no_margins);
+                    set_legacy_transparent_region(h, false);
+                    if hr < 0 {
+                        let _ = set_composition_accent(h, ACCENT_DISABLED, 0, 0);
+                    }
                 }
             }
 
@@ -224,35 +265,53 @@ mod win {
 
 #[cfg(not(target_os = "windows"))]
 mod stub {
+    use super::WindowBackdropMode;
+
     pub fn apply_dark_mode_chrome(_hwnd: isize) {}
-    pub fn set_window_backdrop_blur(_hwnd: isize, _enabled: bool) {}
+    pub fn set_window_backdrop_mode(_hwnd: isize, _mode: WindowBackdropMode) {}
     pub fn restore_and_focus_hwnd(_hwnd: isize) {}
 }
 
 #[cfg(not(target_os = "windows"))]
-pub use stub::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_blur};
+pub use stub::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_mode};
 #[cfg(target_os = "windows")]
-pub use win::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_blur};
+pub use win::{apply_dark_mode_chrome, restore_and_focus_hwnd, set_window_backdrop_mode};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn backdrop_blur_threshold_matches_translucency() {
-        assert!(!should_enable_backdrop_blur(1.0));
-        assert!(!should_enable_backdrop_blur(0.995));
-        assert!(!should_enable_backdrop_blur(f32::NAN));
-        assert!(!should_enable_backdrop_blur(f32::INFINITY));
-        assert!(should_enable_backdrop_blur(0.99));
-        assert!(should_enable_backdrop_blur(0.70));
-        assert!(should_enable_backdrop_blur(crate::config::MIN_WINDOW_OPACITY));
+    fn backdrop_mode_resolves_opaque_transparent_and_frosted_blur() {
+        assert_eq!(resolve_backdrop_mode(1.0, true), WindowBackdropMode::Opaque);
+        assert_eq!(resolve_backdrop_mode(1.0, false), WindowBackdropMode::Opaque);
+        assert_eq!(
+            resolve_backdrop_mode(0.995, true),
+            WindowBackdropMode::Opaque
+        );
+        assert_eq!(
+            resolve_backdrop_mode(f32::NAN, true),
+            WindowBackdropMode::Opaque
+        );
+        assert_eq!(
+            resolve_backdrop_mode(0.75, true),
+            WindowBackdropMode::FrostedBlur
+        );
+        assert_eq!(
+            resolve_backdrop_mode(0.75, false),
+            WindowBackdropMode::TransparentOnly
+        );
+        assert_eq!(
+            resolve_backdrop_mode(crate::config::MIN_WINDOW_OPACITY, true),
+            WindowBackdropMode::FrostedBlur
+        );
     }
 
     #[test]
     fn null_hwnd_backdrop_calls_are_safe_noops() {
         apply_dark_mode_chrome(0);
-        set_window_backdrop_blur(0, true);
-        set_window_backdrop_blur(0, false);
+        set_window_backdrop_mode(0, WindowBackdropMode::FrostedBlur);
+        set_window_backdrop_mode(0, WindowBackdropMode::TransparentOnly);
+        set_window_backdrop_mode(0, WindowBackdropMode::Opaque);
     }
 }

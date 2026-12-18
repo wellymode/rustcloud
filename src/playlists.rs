@@ -75,6 +75,7 @@ pub fn save_local_playlists(path: &Path, playlists: &[Playlist]) -> Result<(), S
     Ok(())
 }
 
+#[cfg(test)]
 pub fn next_local_playlist_id(existing: &[Playlist]) -> u64 {
     existing
         .iter()
@@ -90,6 +91,7 @@ pub fn sync_playlist_derived_fields(pl: &mut Playlist) {
     pl.artwork_url = pl.tracks.iter().find_map(|t| t.artwork_url.clone());
 }
 
+#[cfg(test)]
 pub fn create_local_playlist(
     existing: &[Playlist],
     title: &str,
@@ -115,6 +117,7 @@ pub fn create_local_playlist(
         creator_id: None,
         is_album: false,
         is_local: true,
+        permalink_url: None,
         artwork_url: None,
         track_count: 0,
         tracks: deduped,

@@ -19,6 +19,7 @@ use crate::ui::theme::{
 pub struct TrackRowAction {
     pub play: bool,
     pub toggle_like: bool,
+    pub copy_link: bool,
     pub add_to_queue: bool,
     pub add_to_playlist: bool,
     pub remove: bool,
@@ -157,6 +158,44 @@ pub fn paint_square_avatar(
         Stroke::new(1.0_f32, pal.border_strong),
         StrokeKind::Inside,
     );
+}
+
+/// Shared 80×32 Back button with crisp geometric arrow (used across all detail headers).
+pub fn back_button(ui: &mut Ui, ctx: &egui::Context, pal: &Palette) -> bool {
+    let (b_rect, b_resp) = ui.allocate_exact_size(vec2(80.0, 32.0), Sense::click());
+    if ui.is_rect_visible(b_rect) {
+        let hov_t = ctx.animate_bool_with_time(b_resp.id.with("bk_h"), b_resp.hovered(), 0.10);
+        let prs_t = ctx.animate_bool_with_time(
+            b_resp.id.with("bk_p"),
+            b_resp.is_pointer_button_down_on(),
+            0.07,
+        );
+        let p = ui.painter();
+        let bg = mix_color(
+            mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
+            pal.bg_active,
+            prs_t,
+        );
+        let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
+        p.rect_filled(b_rect, RADIUS_CTRL, bg);
+        p.rect_stroke(
+            b_rect,
+            RADIUS_CTRL,
+            Stroke::new(
+                1.0_f32,
+                mix_color(pal.border_subtle, pal.border_strong, hov_t),
+            ),
+            StrokeKind::Inside,
+        );
+        icons::draw_back(p, pos2(b_rect.left() + 18.0, b_rect.center().y), 5.5, fg);
+        let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
+        p.galley(
+            pos2(b_rect.left() + 32.0, b_rect.center().y - g.size().y * 0.5),
+            g,
+            fg,
+        );
+    }
+    b_resp.clicked()
 }
 
 /// Calm button on a 4px grid (`height` = 32 or 36, 4px radius, crisp fast hover/press).
@@ -680,13 +719,15 @@ pub fn track_row_with_meta(
 
     // Reserve aligned right-side action columns based on row mode.
     let right_pad = 12.0;
+    let has_link = track.share_url().is_some();
+    let link_w = if has_link { 32.0 } else { 0.0 };
     let like_w = if can_like { 32.0 } else { 0.0 };
     let dur_w = 48.0;
     let mode_w = match mode {
         TrackRowMode::Standard | TrackRowMode::Queue => 64.0, // add-to-playlist + queue/remove
         TrackRowMode::EditablePlaylist { .. } => 88.0,        // up + down + remove
     };
-    let actions_w = right_pad + like_w + mode_w + dur_w + 16.0;
+    let actions_w = right_pad + like_w + link_w + mode_w + dur_w + 16.0;
 
     let play_rect = Rect::from_min_max(
         row_rect.left_top(),
@@ -1080,6 +1121,27 @@ pub fn track_row_with_meta(
                     } else {
                         ui.allocate_exact_size(vec2(82.0, 28.0), Sense::hover());
                     }
+                }
+            }
+
+            // Copy SoundCloud link (revealed cleanly on row hover).
+            if has_link {
+                if hovered {
+                    if ghost_icon_btn(
+                        ui,
+                        vec2(28.0, 28.0),
+                        false,
+                        false,
+                        "Copy link",
+                        pal,
+                        |p, c, col| icons::draw_link(p, c, 5.6, col),
+                    )
+                    .clicked()
+                    {
+                        action.copy_link = true;
+                    }
+                } else {
+                    ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                 }
             }
 

@@ -9,11 +9,12 @@ use crate::models::{ProfileTab, Track, UserProfile};
 use crate::ui::icons;
 use crate::ui::theme::{
     format_relative_age, mix_color, mono, regular, semibold, Palette, ERROR_RED, RADIUS_CARD,
-    RADIUS_CTRL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, ZERO_RADIUS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, ZERO_RADIUS,
 };
 use crate::ui::widgets::{
-    ghost_icon_btn, mono_tag, paint_square_avatar, paint_square_cover, segmented_option,
-    track_row_with_meta, ui_button, TrackRowMeta, TrackRowMode,
+    back_button, ghost_icon_btn, mono_tag, paint_clipped_text, paint_square_avatar,
+    paint_square_cover, segmented_option, track_row_with_meta, ui_button, TrackRowMeta,
+    TrackRowMode,
 };
 use crate::ui::RustCloudApp;
 
@@ -36,43 +37,6 @@ pub fn profile_display_name(p: &UserProfile) -> &str {
     } else {
         f
     }
-}
-
-fn back_button(ui: &mut Ui, ctx: &egui::Context, pal: &Palette) -> bool {
-    let (b_rect, b_resp) = ui.allocate_exact_size(vec2(80.0, 32.0), Sense::click());
-    if ui.is_rect_visible(b_rect) {
-        let hov_t = ctx.animate_bool_with_time(b_resp.id.with("h"), b_resp.hovered(), 0.10);
-        let prs_t = ctx.animate_bool_with_time(
-            b_resp.id.with("p"),
-            b_resp.is_pointer_button_down_on(),
-            0.07,
-        );
-        let p = ui.painter();
-        let bg = mix_color(
-            mix_color(pal.bg_elevated, pal.bg_hover, hov_t),
-            pal.bg_active,
-            prs_t,
-        );
-        let fg = mix_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t);
-        p.rect_filled(b_rect, RADIUS_CTRL, bg);
-        p.rect_stroke(
-            b_rect,
-            RADIUS_CTRL,
-            Stroke::new(
-                1.0_f32,
-                mix_color(pal.border_subtle, pal.border_strong, hov_t),
-            ),
-            StrokeKind::Inside,
-        );
-        icons::draw_back(p, pos2(b_rect.left() + 18.0, b_rect.center().y), 5.5, fg);
-        let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
-        p.galley(
-            pos2(b_rect.left() + 32.0, b_rect.center().y - g.size().y * 0.5),
-            g,
-            fg,
-        );
-    }
-    b_resp.clicked()
 }
 
 /// Crisp artist card used in `Search -> Artists`.
@@ -111,24 +75,12 @@ pub fn artist_card(
         let display = profile_display_name(user);
         paint_square_avatar(ui, art_rect, tex, display, pal);
 
-        let p = ui.painter();
-        let text_w = (card_w - 20.0).max(40.0);
+        let text_w = (card_w - pad * 2.0).max(40.0);
         let name_clip = Rect::from_min_size(
-            pos2(rect.left() + 10.0, art_rect.bottom() + 8.0),
+            pos2(rect.left() + pad, art_rect.bottom() + 8.0),
             vec2(text_w, 20.0),
         );
-        let mut name_job = egui::text::LayoutJob::single_section(
-            display.to_string(),
-            egui::TextFormat {
-                font_id: semibold(12.0),
-                color: TEXT_PRIMARY,
-                ..Default::default()
-            },
-        );
-        name_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-        let ng = p.layout_job(name_job);
-        p.with_clip_rect(name_clip)
-            .galley(name_clip.left_top(), ng, TEXT_PRIMARY);
+        paint_clipped_text(ui, name_clip, display, semibold(12.0), TEXT_PRIMARY);
 
         let track_word = if user.track_count == 1 {
             "track"
@@ -142,21 +94,10 @@ pub fn artist_card(
             track_word,
         );
         let meta_clip = Rect::from_min_size(
-            pos2(rect.left() + 10.0, name_clip.bottom()),
+            pos2(rect.left() + pad, name_clip.bottom()),
             vec2(text_w, 16.0),
         );
-        let mut meta_job = egui::text::LayoutJob::single_section(
-            meta,
-            egui::TextFormat {
-                font_id: mono(11.0),
-                color: TEXT_MUTED,
-                ..Default::default()
-            },
-        );
-        meta_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-        let mg = p.layout_job(meta_job);
-        p.with_clip_rect(meta_clip)
-            .galley(meta_clip.left_top(), mg, TEXT_MUTED);
+        paint_clipped_text(ui, meta_clip, &meta, mono(11.0), TEXT_MUTED);
     }
     resp.clicked()
 }
@@ -188,6 +129,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
     let mut go_back = false;
     let mut trigger_refresh = false;
     let mut open_url: Option<String> = None;
+    let mut copy_url: Option<String> = None;
 
     // 48px Studio header with Back + Artist name + Refresh / External link.
     let (h_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
@@ -221,7 +163,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(ref url) = permalink {
                     if ghost_icon_btn(
                         ui,
@@ -235,6 +177,19 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                     .clicked()
                     {
                         open_url = Some(url.clone());
+                    }
+                    if ghost_icon_btn(
+                        ui,
+                        vec2(32.0, 32.0),
+                        false,
+                        false,
+                        "Copy profile link",
+                        pal,
+                        |p, c, col| icons::draw_link(p, c, 5.8, col),
+                    )
+                    .clicked()
+                    {
+                        copy_url = Some(url.clone());
                     }
                 }
                 let refresh_lbl = if app.profile_loading {
@@ -257,6 +212,9 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
     }
     if let Some(url) = open_url {
         let _ = webbrowser::open(&url);
+    }
+    if let Some(url) = copy_url {
+        app.copy_link(ctx, &url);
     }
     if trigger_refresh {
         if let Some(uid) = app.active_profile_id {
@@ -440,9 +398,9 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                                 }
                             }
 
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                                 let has_tracks = !app.profile_top_tracks.is_empty()
                                     || !app.profile_tracks.is_empty();
                                 if ui_button(ui, "Play", true, false, 32.0, pal).clicked()
@@ -651,6 +609,7 @@ fn show_profile_track_list(
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -688,6 +647,9 @@ fn show_profile_track_list(
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
                 }
+                if act.copy_link {
+                    copy_link_url = track.share_url();
+                }
                 if act.add_to_queue {
                     enqueue_track = Some(track.clone());
                 }
@@ -716,6 +678,9 @@ fn show_profile_track_list(
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(url) = copy_link_url {
+        app.copy_link(ctx, &url);
     }
     if let Some(track) = enqueue_track {
         app.enqueue_track(track);
@@ -804,19 +769,15 @@ fn show_profile_playlists_grid(
                                         .and_then(|u| app.artwork.get_or_request(ctx, u));
                                     paint_square_cover(ui, art_rect, tex, false, pal);
 
-                                    let p = ui.painter();
                                     let title_clip = Rect::from_min_size(
-                                        pos2(rect.left() + 10.0, art_rect.bottom() + 8.0),
-                                        vec2(card_w - 20.0, 20.0),
+                                        pos2(rect.left() + art_pad, art_rect.bottom() + 8.0),
+                                        vec2(card_w - art_pad * 2.0, 20.0),
                                     );
-                                    let tg = p.layout_no_wrap(
-                                        pl.title.clone(),
+                                    paint_clipped_text(
+                                        ui,
+                                        title_clip,
+                                        &pl.title,
                                         semibold(12.0),
-                                        TEXT_PRIMARY,
-                                    );
-                                    p.with_clip_rect(title_clip).galley(
-                                        title_clip.left_top(),
-                                        tg,
                                         TEXT_PRIMARY,
                                     );
 
@@ -824,13 +785,14 @@ fn show_profile_playlists_grid(
                                     let kind = if pl.is_album { "Album" } else { "Playlist" };
                                     let meta = format!("{kind} · {count} tracks");
                                     let meta_clip = Rect::from_min_size(
-                                        pos2(rect.left() + 10.0, title_clip.bottom()),
-                                        vec2(card_w - 20.0, 16.0),
+                                        pos2(rect.left() + art_pad, title_clip.bottom()),
+                                        vec2(card_w - art_pad * 2.0, 16.0),
                                     );
-                                    let mg = p.layout_no_wrap(meta, mono(11.0), TEXT_MUTED);
-                                    p.with_clip_rect(meta_clip).galley(
-                                        meta_clip.left_top(),
-                                        mg,
+                                    paint_clipped_text(
+                                        ui,
+                                        meta_clip,
+                                        &meta,
+                                        mono(11.0),
                                         TEXT_MUTED,
                                     );
                                 }
@@ -899,20 +861,38 @@ fn show_artist_playlist_detail(
     }
 
     let mut play_all = false;
-    let mut copy_local = false;
+    let mut save_cloud = false;
+    let mut copy_pl_url: Option<String> = None;
+    let pl_share_url = pl.share_url();
     egui::Frame::NONE
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if ui_button(ui, "Play all", true, false, 32.0, pal).clicked() {
                     play_all = true;
                 }
-                if !pl.tracks.is_empty()
-                    && ui_button(ui, "Copy to local", false, false, 32.0, pal).clicked()
+                if app.user.is_some()
+                    && !pl.tracks.is_empty()
+                    && ui_button(ui, "Save to playlists", false, false, 32.0, pal).clicked()
                 {
-                    copy_local = true;
+                    save_cloud = true;
+                }
+                if let Some(ref url) = pl_share_url {
+                    if ghost_icon_btn(
+                        ui,
+                        vec2(32.0, 32.0),
+                        false,
+                        false,
+                        "Copy link",
+                        pal,
+                        |p, c, col| icons::draw_link(p, c, 5.8, col),
+                    )
+                    .clicked()
+                    {
+                        copy_pl_url = Some(url.clone());
+                    }
                 }
                 ui.label(
                     RichText::new(format!("by {}", pl.creator))
@@ -925,8 +905,11 @@ fn show_artist_playlist_detail(
     if play_all && !pl.tracks.is_empty() {
         app.play_from_list(pl.tracks.clone(), 0);
     }
-    if copy_local && !pl.tracks.is_empty() {
-        app.duplicate_playlist_to_local(&pl.title, pl.tracks.clone());
+    if save_cloud && !pl.tracks.is_empty() {
+        app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
+    }
+    if let Some(url) = copy_pl_url {
+        app.copy_link(ctx, &url);
     }
 
     show_profile_track_list(

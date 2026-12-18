@@ -22,8 +22,8 @@ pub const BORDER_STRONG: Color32 = Color32::from_rgb(46, 46, 54);
 pub const BORDER_FOCUS: Color32 = Color32::from_rgb(138, 138, 150);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 237, 239);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(155, 155, 163);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(102, 102, 110);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(166, 166, 175);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(126, 126, 136);
 
 /// Default monochrome accent (crisp off-white).
 pub const ACCENT_MONO: Color32 = Color32::from_rgb(236, 236, 240);
@@ -135,7 +135,7 @@ impl Palette {
         };
 
         let op = window_opacity.clamp(crate::config::MIN_WINDOW_OPACITY, 1.0);
-        if !crate::platform::should_enable_backdrop_blur(op) {
+        if !crate::platform::is_translucent_opacity(op) {
             return base;
         }
 

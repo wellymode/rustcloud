@@ -15,9 +15,9 @@ use crate::models::{AppEvent, User};
 const OAUTH_POLL_INTERVAL_MS: u64 = 800;
 const OAUTH_TIMEOUT_SECS: u64 = 180;
 const PRIMARY_WITH_FALLBACK_HOSTS: &[&str] = &[
-    MOTLY_AUTH_API_HOST,
     "https://api.scdinternal.site",
     "https://api.scnative.space",
+    MOTLY_AUTH_API_HOST,
 ];
 
 /// Controls whether browser OAuth starts with `motlysuana.org` (+ auto-fallback)
@@ -234,9 +234,10 @@ mod tests {
     }
 
     #[test]
-    fn login_candidate_hosts_prioritizes_motly_primary_and_supports_manual_fallback() {
+    fn login_candidate_hosts_prioritizes_full_crud_gateway_and_keeps_motly_fallback() {
         let primary = login_candidate_hosts(OAuthLoginMode::PrimaryWithFallback);
-        assert_eq!(primary[0], MOTLY_AUTH_API_HOST);
+        assert_eq!(primary[0], "https://api.scdinternal.site");
+        assert!(primary.contains(&MOTLY_AUTH_API_HOST));
         assert!(primary.len() >= 3);
 
         let fallback = login_candidate_hosts(OAuthLoginMode::FallbackOnly);
