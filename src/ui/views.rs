@@ -2563,7 +2563,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                         setting_row(
                             ui,
                             "Window opacity",
-                            Some("Translucent background — text and artwork stay opaque"),
+                            Some("Frosted glass blur behind background — text and artwork stay opaque"),
                             196.0,
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;

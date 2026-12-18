@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_VOLUME: f32 = 0.75;
 const DEFAULT_CACHE_LIMIT_MB: u64 = 250;
 pub const CACHE_LIMIT_PRESETS_MB: &[u64] = &[50, 100, 250, 500, 1024, 0];
-pub const MIN_WINDOW_OPACITY: f32 = 0.40;
+pub const MIN_WINDOW_OPACITY: f32 = 0.25;
 
 fn default_true() -> bool {
     true

@@ -43,7 +43,10 @@ use crate::models::{
     Playlist, PlaylistFilter, ProfileTab, RecommendedPlaylist, RepeatMode, SearchMode,
     StreamQuality, Track, User, UserProfile,
 };
-use crate::platform::{NativeApp, TrayAction, TrayController};
+use crate::platform::{
+    apply_dark_mode_chrome, set_window_backdrop_blur, should_enable_backdrop_blur, NativeApp,
+    TrayAction, TrayController,
+};
 use crate::playlists::{
     create_local_playlist, load_local_playlists, move_track, remove_track_at,
     resolve_local_playlists_path, save_local_playlists, sync_playlist_derived_fields,
@@ -223,10 +226,13 @@ pub struct RustCloudApp {
     notice: Option<Notice>,
     last_time: f64,
 
-    // Live theme interpolation
+    // Live theme interpolation & native frosted-glass backdrop state
     current_accent: Color32,
     current_tint: Color32,
     last_applied_palette: Palette,
+    window_hwnd: Option<isize>,
+    backdrop_blur_active: bool,
+    last_winit_blur: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -297,6 +303,15 @@ impl RustCloudApp {
         );
 
         let hwnd = extract_hwnd(window);
+        let backdrop_blur_active = should_enable_backdrop_blur(cfg.window_opacity);
+        if let Some(h) = hwnd {
+            if backdrop_blur_active {
+                set_window_backdrop_blur(h, true);
+            } else {
+                apply_dark_mode_chrome(h);
+            }
+        }
+        window.set_blur(backdrop_blur_active);
         let hwnd_ptr = hwnd.map(|h| h as *mut std::ffi::c_void);
         let media = MediaController::start(hwnd_ptr, media_tx, window_hidden.clone(), wake_ui.clone());
         let tray = TrayController::init(hwnd, tray_tx, window_hidden.clone(), wake_tray);
@@ -471,6 +486,9 @@ impl RustCloudApp {
             current_accent: ACCENT_MONO,
             current_tint: Color32::BLACK,
             last_applied_palette: init_palette,
+            window_hwnd: hwnd,
+            backdrop_blur_active,
+            last_winit_blur: backdrop_blur_active,
         };
 
         if app.cfg.oauth_token.is_some() || app.cfg.oauth_session_id.is_some() {
@@ -501,6 +519,13 @@ impl RustCloudApp {
     pub fn apply_window_opacity(&mut self, opacity: f32, save: bool) {
         let clamped = opacity.clamp(MIN_WINDOW_OPACITY, 1.0);
         self.cfg.window_opacity = clamped;
+        let want_blur = should_enable_backdrop_blur(clamped);
+        if want_blur != self.backdrop_blur_active {
+            self.backdrop_blur_active = want_blur;
+            if let Some(hwnd) = self.window_hwnd {
+                set_window_backdrop_blur(hwnd, want_blur);
+            }
+        }
         if save {
             self.save_config();
         }
@@ -3842,6 +3867,11 @@ impl NativeApp for RustCloudApp {
         // Frameless 8-way resize hit borders (must run after widgets so cursor wins at edges).
         Self::handle_resize_edges(ctx, window);
 
+        if self.last_winit_blur != self.backdrop_blur_active {
+            window.set_blur(self.backdrop_blur_active);
+            self.last_winit_blur = self.backdrop_blur_active;
+        }
+
         // Crisp 1px outer border framing the frameless black window against dark desktops.
         let screen = ctx.content_rect();
         ctx.layer_painter(egui::LayerId::new(
@@ -3922,6 +3952,11 @@ impl NativeApp for RustCloudApp {
     fn on_restore_from_tray(&mut self) {
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
+        }
+        if let Some(hwnd) = self.window_hwnd {
+            if self.backdrop_blur_active {
+                set_window_backdrop_blur(hwnd, true);
+            }
         }
     }
 

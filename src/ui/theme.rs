@@ -135,7 +135,7 @@ impl Palette {
         };
 
         let op = window_opacity.clamp(crate::config::MIN_WINDOW_OPACITY, 1.0);
-        if op >= 0.995 {
+        if !crate::platform::should_enable_backdrop_blur(op) {
             return base;
         }
 
@@ -143,10 +143,10 @@ impl Palette {
         let a_base = to_u8(op);
         let a_sidebar = to_u8((op + 0.08).min(0.96));
         let a_player = to_u8((op + 0.12).min(0.98));
-        let a_card = to_u8((op * 0.58 + 0.24).clamp(0.42, 0.94));
-        let a_elev = to_u8((op * 0.56 + 0.30).clamp(0.48, 0.96));
-        let a_hover = to_u8((op * 0.50 + 0.34).clamp(0.50, 0.96));
-        let a_active = to_u8((op * 0.48 + 0.38).clamp(0.54, 0.98));
+        let a_card = to_u8((op * 0.58 + 0.18).clamp(0.30, 0.94));
+        let a_elev = to_u8((op * 0.56 + 0.24).clamp(0.36, 0.96));
+        let a_hover = to_u8((op * 0.50 + 0.28).clamp(0.40, 0.96));
+        let a_active = to_u8((op * 0.48 + 0.32).clamp(0.44, 0.98));
         let a_popover = to_u8((op * 0.20 + 0.78).clamp(0.86, 0.98));
 
         // Subtle luminous hairline keeps glass edges crisp over both dark and light desktop windows.
@@ -535,6 +535,14 @@ mod tests {
         assert_eq!(glass.bg_inner_header, Color32::TRANSPARENT);
         assert_eq!(glass.accent.a(), 255);
         assert_eq!(TEXT_PRIMARY.a(), 255);
+
+        let frosted_min =
+            Palette::tinted_with_opacity(ACCENT_MONO, Color32::BLACK, crate::config::MIN_WINDOW_OPACITY);
+        assert!(frosted_min.is_translucent);
+        assert!(frosted_min.bg_panel_base.a() < glass.bg_panel_base.a());
+        assert!(frosted_min.bg_card.a() >= 70);
+        assert!(frosted_min.bg_popover.a() >= 210);
+        assert_eq!(frosted_min.accent.a(), 255);
 
         // Ensure scaling alpha never double-premultiplies RGB channels.
         let half = scale_alpha(glass.bg_hover, 0.5);
