@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use crossbeam_channel::Sender;
 
 use crate::audio::headless::BgAction;
+use crate::config::Language;
+use crate::i18n::tr;
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +36,16 @@ mod win {
         tray: TrayIcon,
         item_toggle: MenuItem,
         item_play: MenuItem,
+        item_next: MenuItem,
+        item_prev: MenuItem,
+        item_quit: MenuItem,
         hwnd: isize,
         hidden: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
         last_tooltip: Mutex<String>,
         last_playing: AtomicBool,
+        lang: Mutex<Language>,
     }
 
     impl TrayController {
@@ -48,6 +54,7 @@ mod win {
             action_tx: Sender<TrayAction>,
             hidden: Arc<AtomicBool>,
             wake_tray: Arc<dyn Fn() + Send + Sync>,
+            lang: Language,
         ) -> Option<Self> {
             let hwnd = hwnd?;
             let decoded = image::load_from_memory(ICON_PNG).ok()?;
@@ -60,11 +67,16 @@ mod win {
             let icon = Icon::from_rgba(resized.into_raw(), 32, 32).ok()?;
 
             let menu = Menu::new();
-            let item_toggle = MenuItem::new("Hide Window", true, None);
-            let item_play = MenuItem::new("Play / Pause", true, None);
-            let item_next = MenuItem::new("Next Track", true, None);
-            let item_prev = MenuItem::new("Previous Track", true, None);
-            let item_quit = MenuItem::new("Quit", true, None);
+            let item_toggle = MenuItem::new(tr(lang, "Hide Window", "Скрыть окно"), true, None);
+            let item_play = MenuItem::new(
+                tr(lang, "Play / Pause", "Воспроизвести / Пауза"),
+                true,
+                None,
+            );
+            let item_next = MenuItem::new(tr(lang, "Next Track", "Следующий трек"), true, None);
+            let item_prev =
+                MenuItem::new(tr(lang, "Previous Track", "Предыдущий трек"), true, None);
+            let item_quit = MenuItem::new(tr(lang, "Quit", "Выход"), true, None);
 
             let id_toggle = item_toggle.id().clone();
             let id_play = item_play.id().clone();
@@ -169,13 +181,38 @@ mod win {
                 tray,
                 item_toggle,
                 item_play,
+                item_next,
+                item_prev,
+                item_quit,
                 hwnd,
                 hidden,
                 quit_flag,
                 bg_tx,
                 last_tooltip: Mutex::new("RustCloud".to_string()),
                 last_playing: AtomicBool::new(false),
+                lang: Mutex::new(lang),
             })
+        }
+
+        pub fn set_language(&self, lang: Language) {
+            *self.lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
+            let is_hidden = self.hidden.load(Ordering::Acquire);
+            self.item_toggle.set_text(if is_hidden {
+                tr(lang, "Show Window", "Показать окно")
+            } else {
+                tr(lang, "Hide Window", "Скрыть окно")
+            });
+            let playing = self.last_playing.load(Ordering::Relaxed);
+            self.item_play.set_text(if playing {
+                tr(lang, "Pause", "Пауза")
+            } else {
+                tr(lang, "Play", "Воспроизвести")
+            });
+            self.item_next
+                .set_text(tr(lang, "Next Track", "Следующий трек"));
+            self.item_prev
+                .set_text(tr(lang, "Previous Track", "Предыдущий трек"));
+            self.item_quit.set_text(tr(lang, "Quit", "Выход"));
         }
 
         pub fn attach_headless_tx(&self, tx: Sender<BgAction>) {
@@ -184,14 +221,18 @@ mod win {
 
         pub fn hide_now(&self) {
             self.hidden.store(true, Ordering::Release);
-            self.item_toggle.set_text("Show Window");
+            let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
+            self.item_toggle
+                .set_text(tr(lang, "Show Window", "Показать окно"));
             unsafe {
                 ShowWindow(self.hwnd as HWND, SW_HIDE);
             }
         }
 
         pub fn mark_shown(&self) {
-            self.item_toggle.set_text("Hide Window");
+            let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
+            self.item_toggle
+                .set_text(tr(lang, "Hide Window", "Скрыть окно"));
         }
 
         pub fn quit_requested(&self) -> bool {
@@ -201,8 +242,12 @@ mod win {
         pub fn update_now_playing(&self, track: Option<(&str, &str)>, playing: bool) {
             let prev_playing = self.last_playing.swap(playing, Ordering::Relaxed);
             if prev_playing != playing {
-                self.item_play
-                    .set_text(if playing { "Pause" } else { "Play" });
+                let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
+                self.item_play.set_text(if playing {
+                    tr(lang, "Pause", "Пауза")
+                } else {
+                    tr(lang, "Play", "Воспроизвести")
+                });
             }
             let next_tip = match track {
                 Some((title, artist)) if !artist.is_empty() => {
@@ -259,12 +304,15 @@ mod stub {
             _action_tx: Sender<TrayAction>,
             hidden: Arc<AtomicBool>,
             _repaint: Arc<dyn Fn() + Send + Sync>,
+            _lang: Language,
         ) -> Option<Self> {
             Some(Self {
                 hidden,
                 quit_flag: Arc::new(AtomicBool::new(false)),
             })
         }
+
+        pub fn set_language(&self, _lang: Language) {}
 
         pub fn attach_headless_tx(&self, _tx: Sender<BgAction>) {}
 

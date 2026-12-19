@@ -9,6 +9,6 @@ pub use single_instance::SingleInstanceGuard;
 pub use tray::{TrayAction, TrayController};
 pub use win_ui::{
     apply_dark_mode_chrome, is_system_transparency_enabled, is_translucent_opacity,
-    open_system_transparency_settings, resolve_effective_backdrop_mode, restore_and_focus_hwnd,
-    set_window_backdrop_mode, WindowBackdropMode,
+    resolve_effective_backdrop_mode, restore_and_focus_hwnd, set_window_backdrop_mode,
+    WindowBackdropMode,
 };

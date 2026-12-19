@@ -4,11 +4,10 @@ mod api;
 mod artwork;
 mod audio;
 mod config;
-mod history;
+mod i18n;
 mod lyrics;
 mod models;
 mod platform;
-mod playlists;
 mod ui;
 
 use std::io::Write;

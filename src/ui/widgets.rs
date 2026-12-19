@@ -8,6 +8,8 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
+use crate::config::Language;
+use crate::i18n::tr;
 use crate::models::Track;
 use crate::ui::icons;
 use crate::ui::theme::{
@@ -160,9 +162,14 @@ pub fn paint_square_avatar(
     );
 }
 
-/// Shared 80×32 Back button with crisp geometric arrow (used across all detail headers).
-pub fn back_button(ui: &mut Ui, ctx: &egui::Context, pal: &Palette) -> bool {
-    let (b_rect, b_resp) = ui.allocate_exact_size(vec2(80.0, 32.0), Sense::click());
+/// Shared Back button with crisp geometric arrow (used across all detail headers).
+pub fn back_button(ui: &mut Ui, ctx: &egui::Context, lang: Language, pal: &Palette) -> bool {
+    let label = tr(lang, "Back", "Назад");
+    let g_measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), regular(12.0), TEXT_SECONDARY);
+    let btn_w = (((32.0 + g_measure.size().x + 14.0) / 4.0).ceil() * 4.0).max(80.0);
+    let (b_rect, b_resp) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::click());
     if ui.is_rect_visible(b_rect) {
         let hov_t = ctx.animate_bool_with_time(b_resp.id.with("bk_h"), b_resp.hovered(), 0.10);
         let prs_t = ctx.animate_bool_with_time(
@@ -188,7 +195,7 @@ pub fn back_button(ui: &mut Ui, ctx: &egui::Context, pal: &Palette) -> bool {
             StrokeKind::Inside,
         );
         icons::draw_back(p, pos2(b_rect.left() + 18.0, b_rect.center().y), 5.5, fg);
-        let g = p.layout_no_wrap("Back".to_string(), regular(12.0), fg);
+        let g = p.layout_no_wrap(label.to_string(), regular(12.0), fg);
         p.galley(
             pos2(b_rect.left() + 32.0, b_rect.center().y - g.size().y * 0.5),
             g,
@@ -644,6 +651,7 @@ pub fn track_row(
     is_playing: bool,
     can_like: bool,
     mode: TrackRowMode,
+    lang: Language,
     pal: &Palette,
 ) -> TrackRowAction {
     track_row_with_meta(
@@ -657,6 +665,7 @@ pub fn track_row(
         can_like,
         mode,
         TrackRowMeta::default(),
+        lang,
         pal,
     )
 }
@@ -674,6 +683,7 @@ pub fn track_row_with_meta(
     can_like: bool,
     mode: TrackRowMode,
     meta: TrackRowMeta<'_>,
+    lang: Language,
     pal: &Palette,
 ) -> TrackRowAction {
     let mut action = TrackRowAction::default();
@@ -822,10 +832,10 @@ pub fn track_row_with_meta(
     if meta.is_repost {
         match meta.reposter {
             Some(by) => {
-                pre_reposter.push_str(" · Repost by ");
+                pre_reposter.push_str(tr(lang, " · Repost by ", " · Репост от "));
                 reposter_name = Some(by);
             }
-            None => pre_reposter.push_str(" · Repost"),
+            None => pre_reposter.push_str(tr(lang, " · Repost", " · Репост")),
         }
     }
     if let Some(age) = meta.age_label {
@@ -1006,7 +1016,7 @@ pub fn track_row_with_meta(
                             vec2(28.0, 28.0),
                             false,
                             false,
-                            "Add to queue",
+                            tr(lang, "Add to queue", "В очередь"),
                             pal,
                             |p, c, col| icons::draw_plus(p, c, 6.0, col),
                         )
@@ -1019,7 +1029,7 @@ pub fn track_row_with_meta(
                             vec2(28.0, 28.0),
                             false,
                             false,
-                            "Add to playlist",
+                            tr(lang, "Add to playlist", "В плейлист"),
                             pal,
                             |p, c, col| icons::draw_playlist_add(p, c, 6.0, col),
                         )
@@ -1037,7 +1047,7 @@ pub fn track_row_with_meta(
                         vec2(28.0, 28.0),
                         false,
                         false,
-                        "Remove from queue",
+                        tr(lang, "Remove from queue", "Удалить из очереди"),
                         pal,
                         |p, c, col| {
                             let c_dim = if hovered { col } else { TEXT_MUTED };
@@ -1054,7 +1064,7 @@ pub fn track_row_with_meta(
                             vec2(28.0, 28.0),
                             false,
                             false,
-                            "Add to playlist",
+                            tr(lang, "Add to playlist", "В плейлист"),
                             pal,
                             |p, c, col| icons::draw_playlist_add(p, c, 6.0, col),
                         )
@@ -1076,7 +1086,7 @@ pub fn track_row_with_meta(
                             vec2(26.0, 28.0),
                             false,
                             false,
-                            "Remove from playlist",
+                            tr(lang, "Remove from playlist", "Удалить из плейлиста"),
                             pal,
                             |p, c, col| icons::draw_close(p, c, col),
                         )
@@ -1090,7 +1100,7 @@ pub fn track_row_with_meta(
                                 vec2(24.0, 28.0),
                                 false,
                                 false,
-                                "Move down",
+                                tr(lang, "Move down", "Ниже"),
                                 pal,
                                 |p, c, col| icons::draw_chevron_down(p, c, 5.2, col),
                             )
@@ -1107,7 +1117,7 @@ pub fn track_row_with_meta(
                                 vec2(24.0, 28.0),
                                 false,
                                 false,
-                                "Move up",
+                                tr(lang, "Move up", "Выше"),
                                 pal,
                                 |p, c, col| icons::draw_chevron_up(p, c, 5.2, col),
                             )
@@ -1132,7 +1142,7 @@ pub fn track_row_with_meta(
                         vec2(28.0, 28.0),
                         false,
                         false,
-                        "Copy link",
+                        tr(lang, "Copy link", "Скопировать ссылку"),
                         pal,
                         |p, c, col| icons::draw_link(p, c, 5.6, col),
                     )
@@ -1153,7 +1163,11 @@ pub fn track_row_with_meta(
                         vec2(28.0, 28.0),
                         track.liked,
                         false,
-                        if track.liked { "Unlike" } else { "Like" },
+                        if track.liked {
+                            tr(lang, "Unlike", "Убрать лайк")
+                        } else {
+                            tr(lang, "Like", "Лайк")
+                        },
                         pal,
                         |p, c, col| {
                             icons::draw_heart(

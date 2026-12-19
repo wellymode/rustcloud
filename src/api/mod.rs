@@ -1,10 +1,7 @@
 pub mod auth;
-pub mod browser_cookies;
 pub mod catalog;
 pub mod feed;
 pub mod hls_crypto;
-pub mod oauth_login;
-pub mod oauth_stream;
 pub mod recommendations;
 pub mod stream;
 pub mod updates;
@@ -16,45 +13,35 @@ use std::time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::config::{normalize_oauth_api_host, normalize_oauth_token};
+/// Deserializes either a missing field OR an explicit JSON `null` as `T::default()`.
+/// Prevents `serde` from failing when SoundCloud `api-v2` returns `"tracks": null`
+/// or `"collection": null` instead of `[]`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+use crate::config::normalize_oauth_token;
 
 pub const SC_BASE_URL: &str = "https://soundcloud.com";
 pub const SC_API_V2: &str = "https://api-v2.soundcloud.com";
-pub const MOTLY_AUTH_API_HOST: &str = "https://motlysuana.org";
-pub const FALLBACK_OAUTH_API_HOSTS: &[&str] = &[
-    "https://api.scdinternal.site",
-    "https://api.scnative.space",
-];
 pub const SC_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CLIENT_ID_MIN_REFRESH: Duration = Duration::from_secs(30);
 
-/// Resolves the strict OAuth API host list for an active session so credentials from
-/// `motlysuana.org` are never sent to fallback third-party hosts (and vice versa).
-pub fn resolve_session_hosts(pinned_host: Option<&str>) -> &'static [&'static str] {
-    match pinned_host.and_then(normalize_oauth_api_host).as_deref() {
-        Some(MOTLY_AUTH_API_HOST) => &[MOTLY_AUTH_API_HOST],
-        Some("https://api.scnative.space") => &[
-            "https://api.scnative.space",
-            "https://api.scdinternal.site",
-        ],
-        Some("https://api.scdinternal.site") | None | Some(_) => FALLBACK_OAUTH_API_HOSTS,
-    }
-}
-
-/// Direct SoundCloud API v2 client supporting both `oauth_token` (direct api-v2 non-DRM HQ)
-/// and one-click `oauth_session_id` (OAuth Allow flow via `motlysuana.org` or backup hosts).
+/// Direct SoundCloud API v2 client authenticated with the user's browser `oauth_token` (`2-...`).
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
     pub(crate) media_http: Client,
-    pub(crate) no_redirect_http: Client,
     pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
-    pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
-    pub(crate) oauth_api_host: Arc<RwLock<Option<String>>>,
     pub(crate) client_id: Arc<RwLock<Option<String>>>,
     pub(crate) user_id: Arc<RwLock<Option<u64>>>,
     pub(crate) refresh_gate: Arc<Mutex<Option<Instant>>>,
@@ -86,7 +73,7 @@ impl SoundCloudClient {
         media_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
 
         let media_http = Client::builder()
-            .default_headers(media_headers.clone())
+            .default_headers(media_headers)
             .redirect(reqwest::redirect::Policy::limited(10))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
@@ -94,15 +81,6 @@ impl SoundCloudClient {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed to build media HTTP client: {e}"))?;
-
-        let no_redirect_http = Client::builder()
-            .default_headers(media_headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(6))
-            .read_timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| format!("Failed to build no-redirect HTTP client: {e}"))?;
 
         let clean_token = oauth_token.as_deref().and_then(normalize_oauth_token);
         let clean_cid = client_id
@@ -112,10 +90,7 @@ impl SoundCloudClient {
         Ok(Self {
             http,
             media_http,
-            no_redirect_http,
             oauth_token: Arc::new(RwLock::new(clean_token)),
-            oauth_session_id: Arc::new(RwLock::new(None)),
-            oauth_api_host: Arc::new(RwLock::new(None)),
             client_id: Arc::new(RwLock::new(clean_cid)),
             user_id: Arc::new(RwLock::new(None)),
             refresh_gate: Arc::new(Mutex::new(None)),
@@ -133,56 +108,10 @@ impl SoundCloudClient {
 
     pub async fn set_oauth_token(&self, token: Option<String>) {
         let clean = token.as_deref().and_then(normalize_oauth_token);
+        let is_none = clean.is_none();
         *self.oauth_token.write().await = clean;
-        if self.oauth_token.read().await.is_none() && self.oauth_session_id.read().await.is_none() {
+        if is_none {
             *self.user_id.write().await = None;
-        }
-    }
-
-    pub async fn set_oauth_session_id(&self, session_id: Option<String>) {
-        let clean = session_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "undefined" && s != "null");
-        *self.oauth_session_id.write().await = clean;
-        if self.oauth_token.read().await.is_none() && self.oauth_session_id.read().await.is_none() {
-            *self.user_id.write().await = None;
-        }
-    }
-
-    pub async fn set_oauth_api_host(&self, host: Option<String>) {
-        let clean = host.as_deref().and_then(normalize_oauth_api_host);
-        *self.oauth_api_host.write().await = clean;
-    }
-
-    pub(crate) async fn active_oauth_hosts(&self) -> &'static [&'static str] {
-        let guard = self.oauth_api_host.read().await;
-        resolve_session_hosts(guard.as_deref())
-    }
-
-    /// Best-effort server-side session revocation (`POST /auth/logout` on `motly-auth-api`).
-    pub async fn logout_remote_session(
-        http: Client,
-        session_id: String,
-        pinned_host: Option<String>,
-    ) {
-        for &host in resolve_session_hosts(pinned_host.as_deref()) {
-            let url = format!("{host}/auth/logout");
-            match http
-                .post(&url)
-                .header("x-session-id", &session_id)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
-                Ok(resp)
-                    if resp.status().is_success()
-                        || resp.status() == StatusCode::UNAUTHORIZED
-                        || resp.status() == StatusCode::NOT_FOUND =>
-                {
-                    break;
-                }
-                _ => {}
-            }
         }
     }
 
@@ -192,10 +121,6 @@ impl SoundCloudClient {
 
     pub async fn current_client_id(&self) -> Option<String> {
         self.client_id.read().await.clone()
-    }
-
-    pub async fn current_session_id(&self) -> Option<String> {
-        self.oauth_session_id.read().await.clone()
     }
 
     pub async fn has_direct_token(&self) -> bool {
@@ -318,9 +243,21 @@ impl SoundCloudClient {
         url: &str,
         cid: &str,
     ) -> Result<T, (Option<StatusCode>, String)> {
+        let tok = self.oauth_token.read().await.clone();
+        self.send_json_with_cid_and_token(method, url, cid, tok.as_deref())
+            .await
+    }
+
+    pub(crate) async fn send_json_with_cid_and_token<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+        token: Option<&str>,
+    ) -> Result<T, (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
         let mut req = self.http.request(method, &full_url);
-        if let Some(tok) = self.oauth_token.read().await.as_deref() {
+        if let Some(tok) = token {
             req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
         }
 
@@ -339,9 +276,18 @@ impl SoundCloudClient {
             };
             return Err((Some(status), detail));
         }
-        resp.json::<T>()
+        let text = resp
+            .text()
             .await
-            .map_err(|e| (Some(status), format!("JSON decode error: {e}")))
+            .map_err(|e| (Some(status), format!("Failed to read response body: {e}")))?;
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            let preview: String = text.trim().chars().take(120).collect();
+            if preview.is_empty() {
+                (Some(status), format!("JSON decode error: {e} (empty body)"))
+            } else {
+                (Some(status), format!("JSON decode error: {e}"))
+            }
+        })
     }
 
     async fn send_json_body_with_cid<T: DeserializeOwned>(
@@ -376,9 +322,18 @@ impl SoundCloudClient {
             };
             return Err((Some(status), detail));
         }
-        resp.json::<T>()
+        let text = resp
+            .text()
             .await
-            .map_err(|e| (Some(status), format!("JSON decode error: {e}")))
+            .map_err(|e| (Some(status), format!("Failed to read response body: {e}")))?;
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            let preview: String = text.trim().chars().take(120).collect();
+            if preview.is_empty() {
+                (Some(status), format!("JSON decode error: {e} (empty body)"))
+            } else {
+                (Some(status), format!("JSON decode error: {e}"))
+            }
+        })
     }
 
     async fn send_empty_with_cid(
@@ -402,93 +357,6 @@ impl SoundCloudClient {
             return Err((Some(status), format!("HTTP {status}")));
         }
         Ok(())
-    }
-
-    pub(crate) async fn scnative_request_json<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<T, String> {
-        let sid = self
-            .current_session_id()
-            .await
-            .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let mut last_err = "OAuth API unreachable".to_string();
-
-        for &host in self.active_oauth_hosts().await {
-            let url = format!("{host}{path}");
-            let mut req = self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(12));
-            if let Some(ref b) = body {
-                req = req
-                    .header(CONTENT_TYPE, "application/json")
-                    .json(b);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    return resp
-                        .json::<T>()
-                        .await
-                        .map_err(|e| format!("JSON decode error: {e}"));
-                }
-                Ok(resp) => {
-                    let st = resp.status();
-                    last_err = format!("HTTP {st}");
-                    if st == StatusCode::UNAUTHORIZED || st == StatusCode::NOT_FOUND {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("Network error: {e}");
-                }
-            }
-            if method != Method::GET {
-                break;
-            }
-        }
-        Err(last_err)
-    }
-
-    pub(crate) async fn scnative_send_empty(
-        &self,
-        method: Method,
-        path: &str,
-    ) -> Result<(), String> {
-        let sid = self
-            .current_session_id()
-            .await
-            .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let mut last_err = "OAuth API unreachable".to_string();
-
-        for &host in self.active_oauth_hosts().await {
-            let url = format!("{host}{path}");
-            match self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp) => {
-                    let st = resp.status();
-                    last_err = format!("HTTP {st}");
-                    if st == StatusCode::UNAUTHORIZED {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => last_err = format!("Network error: {e}"),
-            }
-            if method != Method::GET {
-                break;
-            }
-        }
-        Err(last_err)
     }
 }
 
@@ -517,23 +385,6 @@ mod tests {
         assert_eq!(
             append_client_id("https://api-v2.soundcloud.com/me?client_id=xyz", "abc"),
             "https://api-v2.soundcloud.com/me?client_id=xyz"
-        );
-    }
-
-    #[test]
-    fn resolve_session_hosts_pins_motly_strictly_and_preserves_legacy_fallback() {
-        assert_eq!(
-            resolve_session_hosts(Some("https://motlysuana.org")),
-            &["https://motlysuana.org"]
-        );
-        assert_eq!(
-            resolve_session_hosts(Some("https://api.scnative.space")),
-            &["https://api.scnative.space", "https://api.scdinternal.site"]
-        );
-        assert_eq!(resolve_session_hosts(None), FALLBACK_OAUTH_API_HOSTS);
-        assert_eq!(
-            resolve_session_hosts(Some("https://untrusted.example.com")),
-            FALLBACK_OAUTH_API_HOSTS
         );
     }
 }

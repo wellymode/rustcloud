@@ -6,6 +6,8 @@ use egui::{
 };
 
 use crate::audio::eq::{preset_name, response_db, Gains, BANDS, BAND_LABELS, MAX_DB, PRESETS};
+use crate::config::Language;
+use crate::i18n::{eq_preset_label, tr};
 use crate::ui::theme::{
     mix_color, mono, regular, Palette, RADIUS_CTRL, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
@@ -23,6 +25,7 @@ pub struct EqUiResult {
 /// Renders the complete 10-band graphic equalizer:
 /// Enable & Anti-clip toggles, 8 presets (from MotlySCL), live animated RBJ frequency response
 /// curve, and 10 vertical dB faders (click, drag, double-click to zero, scroll to nudge).
+#[allow(clippy::too_many_arguments)]
 pub fn show_equalizer_body(
     ui: &mut Ui,
     id_salt: &str,
@@ -30,18 +33,22 @@ pub fn show_equalizer_body(
     no_clip: &mut bool,
     gains: &mut Gains,
     compact: bool,
+    lang: Language,
     pal: &Palette,
 ) -> EqUiResult {
     let mut res = EqUiResult::default();
     let ctx = ui.ctx().clone();
+    let on_off = [tr(lang, "Off", "Выкл"), tr(lang, "On", "Вкл")];
 
     // ── Top Controls: Enable | Anti-clip | Reset ─────────────────────────────
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
-        let g = ui
-            .painter()
-            .layout_no_wrap("Equalizer".to_string(), regular(12.0), TEXT_PRIMARY);
+        let g = ui.painter().layout_no_wrap(
+            tr(lang, "Equalizer", "Эквалайзер").to_string(),
+            regular(12.0),
+            TEXT_PRIMARY,
+        );
         let (lbl_r, _) = ui.allocate_exact_size(vec2(g.size().x + 4.0, 32.0), Sense::hover());
         ui.painter().galley(
             pos2(lbl_r.left(), lbl_r.center().y - g.size().y * 0.5),
@@ -49,9 +56,13 @@ pub fn show_equalizer_body(
             TEXT_PRIMARY,
         );
 
-        if let Some(next) =
-            segmented_option(ui, (id_salt, "eq_enabled"), &["Off", "On"], usize::from(*enabled), pal)
-        {
+        if let Some(next) = segmented_option(
+            ui,
+            (id_salt, "eq_enabled"),
+            &on_off,
+            usize::from(*enabled),
+            pal,
+        ) {
             *enabled = next == 1;
             res.changed = true;
             res.commit_config = true;
@@ -59,9 +70,11 @@ pub fn show_equalizer_body(
 
         ui.add_space(8.0);
 
-        let ag = ui
-            .painter()
-            .layout_no_wrap("Anti-clip".to_string(), regular(12.0), TEXT_SECONDARY);
+        let ag = ui.painter().layout_no_wrap(
+            tr(lang, "Anti-clip", "Анти-клип").to_string(),
+            regular(12.0),
+            TEXT_SECONDARY,
+        );
         let (ac_r, _) = ui.allocate_exact_size(vec2(ag.size().x + 4.0, 32.0), Sense::hover());
         ui.painter().galley(
             pos2(ac_r.left(), ac_r.center().y - ag.size().y * 0.5),
@@ -69,9 +82,13 @@ pub fn show_equalizer_body(
             TEXT_SECONDARY,
         );
 
-        if let Some(next) =
-            segmented_option(ui, (id_salt, "eq_noclip"), &["Off", "On"], usize::from(*no_clip), pal)
-        {
+        if let Some(next) = segmented_option(
+            ui,
+            (id_salt, "eq_noclip"),
+            &on_off,
+            usize::from(*no_clip),
+            pal,
+        ) {
             *no_clip = next == 1;
             res.changed = true;
             res.commit_config = true;
@@ -80,7 +97,7 @@ pub fn show_equalizer_body(
         let is_flat = gains.iter().all(|g| g.abs() < 0.05);
         if !is_flat {
             ui.add_space(4.0);
-            if ui_button(ui, "Reset", false, false, 32.0, pal).clicked() {
+            if ui_button(ui, tr(lang, "Reset", "Сбросить"), false, false, 32.0, pal).clicked() {
                 *gains = [0.0; 10];
                 res.changed = true;
                 res.commit_config = true;
@@ -96,7 +113,8 @@ pub fn show_equalizer_body(
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (name, preset_gains) in PRESETS {
             let selected = cur_preset == Some(name) && (*enabled || name == "Flat");
-            if eq_preset_chip(ui, (id_salt, "preset", name), name, selected, pal).clicked() {
+            let disp = eq_preset_label(lang, name);
+            if eq_preset_chip(ui, (id_salt, "preset", name), disp, selected, pal).clicked() {
                 *gains = preset_gains;
                 if name != "Flat" {
                     *enabled = true;
@@ -106,7 +124,7 @@ pub fn show_equalizer_body(
             }
         }
         if cur_preset.is_none() {
-            mono_tag(ui, "Custom", pal.accent, pal);
+            mono_tag(ui, tr(lang, "Custom", "Свой"), pal.accent, pal);
         }
     });
 

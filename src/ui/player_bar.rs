@@ -5,6 +5,8 @@
 use egui::{pos2, vec2, Align, Align2, Color32, Layout, Rect, Sense, Stroke, Ui};
 
 use crate::artwork::ArtworkCache;
+use crate::config::Language;
+use crate::i18n::tr;
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::icons;
 use crate::ui::theme::{
@@ -55,6 +57,7 @@ pub fn show_player_bar(
     eq_active: bool,
     can_like: bool,
     scrub_secs: &mut Option<f64>,
+    lang: Language,
     pal: &Palette,
 ) -> PlayerBarAction {
     let mut act = PlayerBarAction {
@@ -185,7 +188,11 @@ pub fn show_player_bar(
                         vec2(28.0, 28.0),
                         track.liked,
                         false,
-                        if track.liked { "Unlike" } else { "Like" },
+                        if track.liked {
+                            tr(lang, "Unlike", "Убрать лайк")
+                        } else {
+                            tr(lang, "Like", "Лайк")
+                        },
                         pal,
                         |p, c, col| {
                             icons::draw_heart(
@@ -210,7 +217,7 @@ pub fn show_player_bar(
                         vec2(28.0, 28.0),
                         false,
                         false,
-                        "Add to playlist",
+                        tr(lang, "Add to playlist", "В плейлист"),
                         pal,
                         |p, c, col| icons::draw_playlist_add(p, c, 5.8, col),
                     )
@@ -227,7 +234,7 @@ pub fn show_player_bar(
                         vec2(28.0, 28.0),
                         false,
                         false,
-                        "Copy link",
+                        tr(lang, "Copy link", "Скопировать ссылку"),
                         pal,
                         |p, c, col| icons::draw_link(p, c, 5.6, col),
                     )
@@ -246,11 +253,19 @@ pub fn show_player_bar(
                     vec2(text_w, 18.0),
                 );
                 paint_clipped_text(ui, t_clip, &pending.title, semibold(13.0), TEXT_SECONDARY);
-                paint_clipped_text(ui, a_clip, "Loading...", regular(12.0), TEXT_MUTED);
+                paint_clipped_text(
+                    ui,
+                    a_clip,
+                    tr(lang, "Loading...", "Загрузка..."),
+                    regular(12.0),
+                    TEXT_MUTED,
+                );
             } else {
-                let g = ui
-                    .painter()
-                    .layout_no_wrap("Nothing playing".to_string(), regular(12.0), TEXT_MUTED);
+                let g = ui.painter().layout_no_wrap(
+                    tr(lang, "Nothing playing", "Ничего не играет").to_string(),
+                    regular(12.0),
+                    TEXT_MUTED,
+                );
                 ui.painter().galley(
                     pos2(txt_rect.left(), txt_rect.center().y - g.size().y * 0.5),
                     g,
@@ -292,7 +307,11 @@ pub fn show_player_bar(
                 vec2(32.0, 32.0),
                 shuffle,
                 true,
-                if shuffle { "Shuffle: On" } else { "Shuffle: Off" },
+                if shuffle {
+                    tr(lang, "Shuffle: On", "Перемешивание: Вкл")
+                } else {
+                    tr(lang, "Shuffle: Off", "Перемешивание: Выкл")
+                },
                 pal,
                 |p, c, col| {
                     icons::draw_shuffle(p, c, 6.5, col);
@@ -309,7 +328,7 @@ pub fn show_player_bar(
                 vec2(32.0, 32.0),
                 false,
                 false,
-                "Previous (Ctrl+Left)",
+                tr(lang, "Previous (Ctrl+Left)", "Предыдущий (Ctrl+Left)"),
                 pal,
                 |p, c, col| {
                     icons::draw_prev(p, c, 6.0, col);
@@ -341,7 +360,10 @@ pub fn show_player_bar(
                     icons::draw_play(p, draw_rect.center(), 6.5, ink);
                 }
             }
-            if pp_resp.on_hover_text("Play / Pause (Space)").clicked() {
+            if pp_resp
+                .on_hover_text(tr(lang, "Play / Pause (Space)", "Воспроизвести / Пауза (Space)"))
+                .clicked()
+            {
                 act.toggle_play = true;
             }
 
@@ -351,7 +373,7 @@ pub fn show_player_bar(
                 vec2(32.0, 32.0),
                 false,
                 false,
-                "Next (Ctrl+Right)",
+                tr(lang, "Next (Ctrl+Right)", "Следующий (Ctrl+Right)"),
                 pal,
                 |p, c, col| {
                     icons::draw_next(p, c, 6.0, col);
@@ -364,9 +386,9 @@ pub fn show_player_bar(
 
             // Repeat ghost icon (Off / All / One with crisp `1` indicator)
             let repeat_tip = match repeat {
-                RepeatMode::Off => "Repeat: Off",
-                RepeatMode::All => "Repeat: All",
-                RepeatMode::One => "Repeat: One",
+                RepeatMode::Off => tr(lang, "Repeat: Off", "Повтор: Выкл"),
+                RepeatMode::All => tr(lang, "Repeat: All", "Повтор: Все"),
+                RepeatMode::One => tr(lang, "Repeat: One", "Повтор: Один трек"),
             };
             if ghost_icon_btn(
                 ui,
@@ -534,7 +556,11 @@ pub fn show_player_bar(
                 vec2(32.0, 32.0),
                 muted,
                 false,
-                if muted { "Unmute" } else { "Mute" },
+                if muted {
+                    tr(lang, "Unmute", "Включить звук")
+                } else {
+                    tr(lang, "Mute", "Выключить звук")
+                },
                 pal,
                 |p, c, col| {
                     icons::draw_volume(p, c, 6.5, muted || volume <= 0.001, col);
@@ -552,9 +578,9 @@ pub fn show_player_bar(
                 eq_active || eq_open,
                 true,
                 if eq_active {
-                    "Equalizer: On (Ctrl+E)"
+                    tr(lang, "Equalizer: On (Ctrl+E)", "Эквалайзер: Вкл (Ctrl+E)")
                 } else {
-                    "Equalizer (Ctrl+E)"
+                    tr(lang, "Equalizer (Ctrl+E)", "Эквалайзер (Ctrl+E)")
                 },
                 pal,
                 |p, c, col| {
@@ -572,7 +598,7 @@ pub fn show_player_bar(
                 vec2(32.0, 32.0),
                 lyrics_open,
                 true,
-                "Lyrics (Ctrl+L)",
+                tr(lang, "Lyrics (Ctrl+L)", "Текст (Ctrl+L)"),
                 pal,
                 |p, c, col| {
                     icons::draw_lyrics_glyph(p, c, 6.0, col);
@@ -586,7 +612,7 @@ pub fn show_player_bar(
             // Quiet quality / loading badge when room permits.
             if ui.available_width() >= 48.0 {
                 if is_buffering {
-                    mono_tag(ui, "Loading", pal.accent, pal);
+                    mono_tag(ui, tr(lang, "Loading", "Загрузка"), pal.accent, pal);
                 } else if let Some(q) = quality {
                     let fg = if q.is_hq() {
                         HQ_GREEN

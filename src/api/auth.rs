@@ -1,33 +1,8 @@
-use reqwest::{Client, Method};
-use serde::Deserialize;
+use reqwest::{Client, Method, StatusCode};
 
 use crate::api::catalog::normalize_nfc;
 use crate::api::{SoundCloudClient, SC_API_V2, SC_BASE_URL};
 use crate::models::User;
-
-#[derive(Debug, Deserialize)]
-struct MeProductDto {
-    id: Option<String>,
-    name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MeSubscriptionDto {
-    product: Option<MeProductDto>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MeDto {
-    id: u64,
-    username: String,
-    avatar_url: Option<String>,
-    permalink_url: Option<String>,
-    #[serde(default)]
-    subscriptions: Vec<MeSubscriptionDto>,
-    consumer_subscription: Option<MeSubscriptionDto>,
-    #[serde(default)]
-    consumer_subscriptions: Vec<MeSubscriptionDto>,
-}
 
 fn detect_go_plus_product(prod_id: &str, prod_name: &str) -> (bool, Option<String>) {
     let id_trimmed = prod_id.trim();
@@ -74,24 +49,6 @@ fn detect_go_plus_product(prod_id: &str, prod_name: &str) -> (bool, Option<Strin
     (go_plus, label)
 }
 
-fn collect_product_dto(
-    prod: &MeProductDto,
-    is_go_plus: &mut bool,
-    plan_name: &mut Option<String>,
-) {
-    let prod_id = prod.id.as_deref().unwrap_or("");
-    let prod_name = prod.name.as_deref().unwrap_or("");
-    let (go_plus, label) = detect_go_plus_product(prod_id, prod_name);
-    if go_plus {
-        *is_go_plus = true;
-        if let Some(lbl) = label {
-            *plan_name = Some(lbl);
-        }
-    } else if plan_name.is_none() {
-        *plan_name = label;
-    }
-}
-
 fn collect_product_value(
     prod: &serde_json::Value,
     is_go_plus: &mut bool,
@@ -107,32 +64,6 @@ fn collect_product_value(
         }
     } else if plan_name.is_none() {
         *plan_name = label;
-    }
-}
-
-fn me_dto_to_user(me: MeDto) -> User {
-    let mut plan_name: Option<String> = None;
-    let mut is_go_plus = false;
-
-    for sub in me
-        .consumer_subscription
-        .iter()
-        .chain(me.consumer_subscriptions.iter())
-        .chain(me.subscriptions.iter())
-    {
-        if let Some(prod) = &sub.product {
-            collect_product_dto(prod, &mut is_go_plus, &mut plan_name);
-        }
-    }
-
-    User {
-        id: me.id,
-        urn: Some(format!("soundcloud:users:{}", me.id)),
-        username: normalize_nfc(&me.username),
-        avatar_url: me.avatar_url,
-        permalink_url: me.permalink_url,
-        subscription_plan: plan_name,
-        is_go_plus,
     }
 }
 
@@ -248,8 +179,8 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
     Err("Could not extract SoundCloud client_id from homepage".to_string())
 }
 
-/// Maps an OAuth `/me` JSON payload (from `scnative`) into our `User` model.
-pub(crate) fn map_scnative_me(val: &serde_json::Value) -> Result<User, String> {
+/// Maps a SoundCloud `api-v2` `/me` JSON payload into our `User` model.
+pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
     let id = val
         .get("id")
         .and_then(|v| v.as_u64())
@@ -317,37 +248,52 @@ pub(crate) fn map_scnative_me(val: &serde_json::Value) -> Result<User, String> {
 }
 
 impl SoundCloudClient {
-    /// Verifies either the direct `oauth_token` (`api-v2`) or the OAuth `session_id`
+    /// Verifies the currently stored `oauth_token` against `api-v2.soundcloud.com/me`
     /// and returns the authenticated user profile.
     pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
-        if self.has_direct_token().await {
-            let url = format!("{SC_API_V2}/me");
-            let me: MeDto = self.api_request_json(Method::GET, &url).await?;
+        let Some(tok) = self.oauth_token_value().await else {
+            return Err("Missing oauth_token".to_string());
+        };
+        self.verify_candidate_token(&tok).await
+    }
 
-            self.set_user_id(Some(me.id)).await;
-            return Ok(me_dto_to_user(me));
-        }
-
-        if let Some(sid) = self.current_session_id().await {
-            let mut last_err = "OAuth session expired".to_string();
-            for &host in self.active_oauth_hosts().await {
-                match crate::api::oauth_login::fetch_scnative_me(&self.http, host, &sid).await {
-                    Ok(user) => {
-                        self.set_user_id(Some(user.id)).await;
-                        return Ok(user);
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        if last_err.contains("401") {
-                            break;
-                        }
-                    }
-                }
+    /// Verifies a candidate `oauth_token` against `api-v2.soundcloud.com/me` WITHOUT
+    /// overwriting the active client token unless SoundCloud accepts it.
+    pub async fn verify_candidate_token(&self, candidate: &str) -> Result<User, String> {
+        let clean = crate::config::normalize_oauth_token(candidate)
+            .ok_or_else(|| "Invalid oauth_token format".to_string())?;
+        let cid = self.get_or_fetch_client_id().await?;
+        let url = format!("{SC_API_V2}/me");
+        let val = match self
+            .send_json_with_cid_and_token::<serde_json::Value>(
+                Method::GET,
+                &url,
+                &cid,
+                Some(&clean),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_json_with_cid_and_token::<serde_json::Value>(
+                    Method::GET,
+                    &url,
+                    &new_cid,
+                    Some(&clean),
+                )
+                .await
+                .map_err(|(_, e)| e)?
             }
-            return Err(last_err);
-        }
-
-        Err("Missing oauth_token or OAuth session".to_string())
+            Err((_, err)) => return Err(err),
+        };
+        let user = map_me_value(&val)?;
+        self.set_oauth_token(Some(clean)).await;
+        self.set_user_id(Some(user.id)).await;
+        Ok(user)
     }
 }
 
@@ -374,29 +320,35 @@ mod tests {
     }
 
     #[test]
-    fn detects_go_plus_from_consumer_subscription() {
+    fn detects_go_plus_from_consumer_subscription_and_handles_null_subscription_arrays() {
         let raw = r#"{
             "id": 77,
             "username": "go_listener",
-            "subscriptions": [],
+            "subscriptions": null,
+            "consumer_subscriptions": null,
             "consumer_subscription": {
                 "product": { "id": "consumer-high-tier" }
             }
         }"#;
-        let dto: MeDto = serde_json::from_str(raw).expect("MeDto");
-        let direct_user = me_dto_to_user(dto);
-        assert!(direct_user.is_go_plus);
-        assert_eq!(
-            direct_user.subscription_plan.as_deref(),
-            Some("SoundCloud Go+")
-        );
-
         let val: serde_json::Value = serde_json::from_str(raw).expect("Value");
-        let oauth_user = map_scnative_me(&val).expect("map_scnative_me");
+        let oauth_user = map_me_value(&val).expect("map_me_value");
         assert!(oauth_user.is_go_plus);
         assert_eq!(
             oauth_user.subscription_plan.as_deref(),
             Some("SoundCloud Go+")
         );
+
+        let free_raw = r#"{
+            "id": 88,
+            "username": "wellymode",
+            "subscriptions": null,
+            "consumer_subscription": null,
+            "consumer_subscriptions": null
+        }"#;
+        let free_val: serde_json::Value = serde_json::from_str(free_raw).expect("Free Value");
+        let free_user = map_me_value(&free_val).expect("map free user with null arrays");
+        assert_eq!(free_user.id, 88);
+        assert_eq!(free_user.username, "wellymode");
+        assert!(!free_user.is_go_plus);
     }
 }

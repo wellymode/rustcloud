@@ -5,6 +5,10 @@ use egui::{
     pos2, vec2, Align, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
+use crate::config::Language;
+use crate::i18n::{
+    count_followers_word, count_playlists_word, count_tracks, count_tracks_u64, tr,
+};
 use crate::models::{ProfileTab, Track, UserProfile};
 use crate::ui::icons;
 use crate::ui::theme::{
@@ -46,6 +50,7 @@ pub fn artist_card(
     artwork: &mut crate::artwork::ArtworkCache,
     user: &UserProfile,
     card_w: f32,
+    lang: Language,
     pal: &Palette,
 ) -> bool {
     let card_h = card_w + 56.0;
@@ -82,11 +87,7 @@ pub fn artist_card(
         );
         paint_clipped_text(ui, name_clip, display, semibold(12.0), TEXT_PRIMARY);
 
-        let track_word = if user.track_count == 1 {
-            "track"
-        } else {
-            "tracks"
-        };
+        let track_word = count_tracks_u64(lang, user.track_count);
         let meta = format!(
             "{} · {} {}",
             format_compact_count(user.followers_count),
@@ -116,11 +117,12 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
         }
     }
 
+    let lang = app.lang();
     let header_title = app
         .active_profile
         .as_ref()
         .map(|p| profile_display_name(p).to_string())
-        .unwrap_or_else(|| "Artist".to_string());
+        .unwrap_or_else(|| tr(lang, "Artist", "Артист").to_string());
     let permalink = app
         .active_profile
         .as_ref()
@@ -147,7 +149,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            if back_button(ui, ctx, pal) {
+            if back_button(ui, ctx, lang, pal) {
                 go_back = true;
             }
             let title_max_w = (h_rect.width() - 40.0 - 44.0 - 150.0).max(80.0);
@@ -170,7 +172,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                         vec2(32.0, 32.0),
                         false,
                         false,
-                        "Open on SoundCloud",
+                        tr(lang, "Open on SoundCloud", "Открыть на SoundCloud"),
                         pal,
                         |p, c, col| icons::draw_external_link(p, c, 6.0, col),
                     )
@@ -183,7 +185,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                         vec2(32.0, 32.0),
                         false,
                         false,
-                        "Copy profile link",
+                        tr(lang, "Copy profile link", "Скопировать ссылку профиля"),
                         pal,
                         |p, c, col| icons::draw_link(p, c, 5.8, col),
                     )
@@ -193,9 +195,9 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                     }
                 }
                 let refresh_lbl = if app.profile_loading {
-                    "Loading..."
+                    tr(lang, "Loading...", "Загрузка...")
                 } else {
-                    "Refresh"
+                    tr(lang, "Refresh", "Обновить")
                 };
                 if ui_button(ui, refresh_lbl, false, false, 32.0, pal).clicked()
                     && !app.profile_loading
@@ -226,9 +228,13 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Loading artist profile...")
-                    .font(semibold(14.0))
-                    .color(TEXT_SECONDARY),
+                RichText::new(tr(
+                    lang,
+                    "Loading artist profile...",
+                    "Загрузка профиля артиста...",
+                ))
+                .font(semibold(14.0))
+                .color(TEXT_SECONDARY),
             );
         });
         return;
@@ -239,9 +245,13 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("Could not load artist profile")
-                        .font(semibold(14.0))
-                        .color(ERROR_RED),
+                    RichText::new(tr(
+                        lang,
+                        "Could not load artist profile",
+                        "Не удалось загрузить профиль артиста",
+                    ))
+                    .font(semibold(14.0))
+                    .color(ERROR_RED),
                 );
                 ui.add_space(8.0);
                 ui.label(RichText::new(err).font(regular(12.0)).color(TEXT_MUTED));
@@ -302,7 +312,12 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                                         .color(TEXT_PRIMARY),
                                 );
                                 if profile.verified {
-                                    mono_tag(ui, "Verified", pal.accent, pal);
+                                    mono_tag(
+                                        ui,
+                                        tr(lang, "Verified", "Подтверждён"),
+                                        pal.accent,
+                                        pal,
+                                    );
                                 }
                             });
 
@@ -328,21 +343,10 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                                 );
                             }
 
-                            let follower_word = if profile.followers_count == 1 {
-                                "follower"
-                            } else {
-                                "followers"
-                            };
-                            let track_word = if profile.track_count == 1 {
-                                "track"
-                            } else {
-                                "tracks"
-                            };
-                            let pl_word = if profile.playlist_count == 1 {
-                                "playlist"
-                            } else {
-                                "playlists"
-                            };
+                            let follower_word =
+                                count_followers_word(lang, profile.followers_count);
+                            let track_word = count_tracks_u64(lang, profile.track_count);
+                            let pl_word = count_playlists_word(lang, profile.playlist_count);
                             let stats = format!(
                                 "{} {} · {} {} · {} {}",
                                 format_compact_count(profile.followers_count),
@@ -377,9 +381,9 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                                     );
                                     if is_long {
                                         let lbl = if app.profile_bio_expanded {
-                                            "Show less"
+                                            tr(lang, "Show less", "Свернуть")
                                         } else {
-                                            "Show more"
+                                            tr(lang, "Show more", "Развернуть")
                                         };
                                         if ui
                                             .add(
@@ -403,18 +407,26 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                                 let has_tracks = !app.profile_top_tracks.is_empty()
                                     || !app.profile_tracks.is_empty();
-                                if ui_button(ui, "Play", true, false, 32.0, pal).clicked()
+                                if ui_button(
+                                    ui,
+                                    tr(lang, "Play", "Слушать"),
+                                    true,
+                                    false,
+                                    32.0,
+                                    pal,
+                                )
+                                .clicked()
                                     && has_tracks
                                 {
                                     trigger_play_artist = true;
                                 }
                                 if can_follow {
                                     let f_lbl = if app.profile_follow_busy {
-                                        "Updating..."
+                                        tr(lang, "Updating...", "Обновление...")
                                     } else if profile.is_following {
-                                        "Following"
+                                        tr(lang, "Following", "Вы подписаны")
                                     } else {
-                                        "Follow"
+                                        tr(lang, "Follow", "Подписаться")
                                     };
                                     if ui_button(
                                         ui,
@@ -472,7 +484,13 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
             if let Some(next) = segmented_option(
                 ui,
                 "artist_profile_tabs",
-                &["Popular", "Tracks", "Reposts", "Playlists", "Likes"],
+                &[
+                    tr(lang, "Popular", "Популярные"),
+                    tr(lang, "Tracks", "Треки"),
+                    tr(lang, "Reposts", "Репосты"),
+                    tr(lang, "Playlists", "Плейлисты"),
+                    tr(lang, "Likes", "Лайки"),
+                ],
                 sel,
                 pal,
             ) {
@@ -512,7 +530,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 false,
                 app.profile_loading,
                 false,
-                "No popular tracks",
+                tr(lang, "No popular tracks", "Нет популярных треков"),
                 pal,
             );
         }
@@ -527,7 +545,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 false,
                 app.profile_tracks_loading,
                 has_more,
-                "No tracks uploaded yet",
+                tr(lang, "No tracks uploaded yet", "Загруженных треков нет"),
                 pal,
             );
             if load_more {
@@ -545,7 +563,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 true,
                 app.profile_reposts_loading,
                 has_more,
-                "No reposted tracks",
+                tr(lang, "No reposted tracks", "Репостов нет"),
                 pal,
             );
             if load_more {
@@ -566,7 +584,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 false,
                 app.profile_likes_loading,
                 has_more,
-                "No public liked tracks",
+                tr(lang, "No public liked tracks", "Нет публичных лайков"),
                 pal,
             );
             if load_more {
@@ -589,10 +607,15 @@ fn show_profile_track_list(
     empty_label: &str,
     pal: &Palette,
 ) -> bool {
+    let lang = app.lang();
     if tracks.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            let msg = if loading { "Loading..." } else { empty_label };
+            let msg = if loading {
+                tr(lang, "Loading...", "Загрузка...")
+            } else {
+                empty_label
+            };
             ui.label(
                 RichText::new(msg)
                     .font(semibold(13.0))
@@ -621,7 +644,10 @@ fn show_profile_track_list(
         .show(ui, |ui| {
             ui.add_space(4.0);
             for (idx, track) in tracks.iter().enumerate() {
-                let age = track.created_at.as_deref().and_then(format_relative_age);
+                let age = track
+                    .created_at
+                    .as_deref()
+                    .and_then(|ts| format_relative_age(ts, lang));
                 let act = track_row_with_meta(
                     ui,
                     ctx,
@@ -639,6 +665,7 @@ fn show_profile_track_list(
                         age_label: age.as_deref(),
                         is_loading: loading_id == Some(track.id),
                     },
+                    lang,
                     pal,
                 );
                 if act.play {
@@ -664,7 +691,11 @@ fn show_profile_track_list(
             if has_more {
                 ui.add_space(16.0);
                 ui.vertical_centered(|ui| {
-                    let lbl = if loading { "Loading..." } else { "Load more" };
+                    let lbl = if loading {
+                        tr(lang, "Loading...", "Загрузка...")
+                    } else {
+                        tr(lang, "Load more", "Загрузить ещё")
+                    };
                     if ui_button(ui, lbl, false, false, 32.0, pal).clicked() && !loading {
                         load_more = true;
                     }
@@ -701,14 +732,19 @@ fn show_profile_playlists_grid(
     ctx: &egui::Context,
     pal: &Palette,
 ) {
+    let lang = app.lang();
     let playlists = app.profile_playlists.clone();
     if playlists.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             let msg = if app.profile_loading {
-                "Loading playlists..."
+                tr(lang, "Loading playlists...", "Загрузка плейлистов...")
             } else {
-                "No public playlists or albums"
+                tr(
+                    lang,
+                    "No public playlists or albums",
+                    "Нет публичных плейлистов или альбомов",
+                )
             };
             ui.label(
                 RichText::new(msg)
@@ -782,8 +818,12 @@ fn show_profile_playlists_grid(
                                     );
 
                                     let count = pl.track_count.max(pl.tracks.len());
-                                    let kind = if pl.is_album { "Album" } else { "Playlist" };
-                                    let meta = format!("{kind} · {count} tracks");
+                                    let kind = if pl.is_album {
+                                        tr(lang, "Album", "Альбом")
+                                    } else {
+                                        tr(lang, "Playlist", "Плейлист")
+                                    };
+                                    let meta = format!("{kind} · {}", count_tracks(lang, count));
                                     let meta_clip = Rect::from_min_size(
                                         pos2(rect.left() + art_pad, title_clip.bottom()),
                                         vec2(card_w - art_pad * 2.0, 16.0),
@@ -818,12 +858,9 @@ fn show_artist_playlist_detail(
     pl: crate::models::Playlist,
     pal: &Palette,
 ) {
+    let lang = app.lang();
     let count = pl.tracks.len().max(pl.track_count);
-    let count_str = if count == 1 {
-        "1 track".to_string()
-    } else {
-        format!("{count} tracks")
-    };
+    let count_str = count_tracks(lang, count);
 
     let (h_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     ui.painter().rect_filled(h_rect, ZERO_RADIUS, pal.bg_inner_header);
@@ -841,7 +878,7 @@ fn show_artist_playlist_detail(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            if back_button(ui, ctx, pal) {
+            if back_button(ui, ctx, lang, pal) {
                 go_back = true;
             }
             ui.label(
@@ -870,12 +907,22 @@ fn show_artist_playlist_detail(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if ui_button(ui, "Play all", true, false, 32.0, pal).clicked() {
+                if ui_button(ui, tr(lang, "Play all", "Слушать всё"), true, false, 32.0, pal)
+                    .clicked()
+                {
                     play_all = true;
                 }
                 if app.user.is_some()
                     && !pl.tracks.is_empty()
-                    && ui_button(ui, "Save to playlists", false, false, 32.0, pal).clicked()
+                    && ui_button(
+                        ui,
+                        tr(lang, "Save to playlists", "В мои плейлисты"),
+                        false,
+                        false,
+                        32.0,
+                        pal,
+                    )
+                    .clicked()
                 {
                     save_cloud = true;
                 }
@@ -885,7 +932,7 @@ fn show_artist_playlist_detail(
                         vec2(32.0, 32.0),
                         false,
                         false,
-                        "Copy link",
+                        tr(lang, "Copy link", "Скопировать ссылку"),
                         pal,
                         |p, c, col| icons::draw_link(p, c, 5.8, col),
                     )
@@ -895,7 +942,7 @@ fn show_artist_playlist_detail(
                     }
                 }
                 ui.label(
-                    RichText::new(format!("by {}", pl.creator))
+                    RichText::new(format!("{} {}", tr(lang, "by", "от"), pl.creator))
                         .font(regular(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -921,7 +968,7 @@ fn show_artist_playlist_detail(
         false,
         app.profile_playlist_tracks_loading,
         false,
-        "No tracks in playlist",
+        tr(lang, "No tracks in playlist", "В плейлисте нет треков"),
         pal,
     );
 }

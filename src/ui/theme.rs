@@ -478,16 +478,20 @@ pub fn parse_soundcloud_timestamp_secs(raw: &str) -> Option<i64> {
     )
 }
 
-/// Formats a SoundCloud timestamp as a compact relative age (`Just now`, `15m ago`, `4h ago`, `3d ago`, `2w ago`, `5mo ago`, `1y ago`).
-pub fn format_relative_age(raw: &str) -> Option<String> {
+/// Formats a SoundCloud timestamp as a compact relative age (`Just now`, `15m ago`, `4h ago`, `3d ago`, `2w ago`, `5mo ago`, `1y ago` / RU equivalents).
+pub fn format_relative_age(raw: &str, lang: crate::config::Language) -> Option<String> {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
-    format_relative_age_at(raw, now_secs)
+    format_relative_age_at(raw, now_secs, lang)
 }
 
-pub fn format_relative_age_at(raw: &str, now_secs: i64) -> Option<String> {
+pub fn format_relative_age_at(
+    raw: &str,
+    now_secs: i64,
+    lang: crate::config::Language,
+) -> Option<String> {
     let ts = parse_soundcloud_timestamp_secs(raw)?;
     let diff = now_secs.saturating_sub(ts);
     const MINUTE: i64 = 60;
@@ -497,20 +501,41 @@ pub fn format_relative_age_at(raw: &str, now_secs: i64) -> Option<String> {
     const MONTH: i64 = 30 * DAY;
     const YEAR: i64 = 365 * DAY;
 
-    let label = if diff < MINUTE {
-        "Just now".to_string()
-    } else if diff < HOUR {
-        format!("{}m ago", diff / MINUTE)
-    } else if diff < DAY {
-        format!("{}h ago", diff / HOUR)
-    } else if diff < WEEK {
-        format!("{}d ago", diff / DAY)
-    } else if diff < MONTH {
-        format!("{}w ago", diff / WEEK)
-    } else if diff < YEAR {
-        format!("{}mo ago", diff / MONTH)
-    } else {
-        format!("{}y ago", diff / YEAR)
+    let label = match lang {
+        crate::config::Language::En => {
+            if diff < MINUTE {
+                "Just now".to_string()
+            } else if diff < HOUR {
+                format!("{}m ago", diff / MINUTE)
+            } else if diff < DAY {
+                format!("{}h ago", diff / HOUR)
+            } else if diff < WEEK {
+                format!("{}d ago", diff / DAY)
+            } else if diff < MONTH {
+                format!("{}w ago", diff / WEEK)
+            } else if diff < YEAR {
+                format!("{}mo ago", diff / MONTH)
+            } else {
+                format!("{}y ago", diff / YEAR)
+            }
+        }
+        crate::config::Language::Ru => {
+            if diff < MINUTE {
+                "Только что".to_string()
+            } else if diff < HOUR {
+                format!("{}м назад", diff / MINUTE)
+            } else if diff < DAY {
+                format!("{}ч назад", diff / HOUR)
+            } else if diff < WEEK {
+                format!("{}д назад", diff / DAY)
+            } else if diff < MONTH {
+                format!("{}н назад", diff / WEEK)
+            } else if diff < YEAR {
+                format!("{}мес назад", diff / MONTH)
+            } else {
+                format!("{}г назад", diff / YEAR)
+            }
+        }
     };
     Some(label)
 }
@@ -578,16 +603,28 @@ mod tests {
             Some(base)
         );
         assert_eq!(
-            format_relative_age_at("2026-12-15T12:00:00Z", base + 45).as_deref(),
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 45, crate::config::Language::En).as_deref(),
             Some("Just now")
         );
         assert_eq!(
-            format_relative_age_at("2026-12-15T12:00:00Z", base + 3 * 3600).as_deref(),
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 45, crate::config::Language::Ru).as_deref(),
+            Some("Только что")
+        );
+        assert_eq!(
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 3 * 3600, crate::config::Language::En).as_deref(),
             Some("3h ago")
         );
         assert_eq!(
-            format_relative_age_at("2026-12-15T12:00:00Z", base + 5 * 86_400).as_deref(),
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 3 * 3600, crate::config::Language::Ru).as_deref(),
+            Some("3ч назад")
+        );
+        assert_eq!(
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 5 * 86_400, crate::config::Language::En).as_deref(),
             Some("5d ago")
+        );
+        assert_eq!(
+            format_relative_age_at("2026-12-15T12:00:00Z", base + 5 * 86_400, crate::config::Language::Ru).as_deref(),
+            Some("5д назад")
         );
     }
 }

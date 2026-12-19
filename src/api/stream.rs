@@ -11,7 +11,6 @@ use crate::api::hls_crypto::{
     decrypt_aes128_cbc_pkcs7, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
     unwrap_mpeg_ts_audio, HlsKeyDirective,
 };
-use crate::api::oauth_stream::try_stream_oauth_endpoint;
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
 use crate::models::StreamQuality;
 
@@ -1124,7 +1123,7 @@ impl SoundCloudClient {
 
     /// Resolves a track's highest-quality available stream from `start_offset_secs`
     /// (`0.0` for full download, or mid-track HLS segment / HTTP byte-range for instant seek),
-    /// using direct SoundCloud `api-v2` transcodings and the user's OAuth gateway session.
+    /// using direct SoundCloud `api-v2` transcodings.
     pub async fn stream_track_from_offset(
         &self,
         track_id: u64,
@@ -1133,29 +1132,6 @@ impl SoundCloudClient {
         duration_hint_secs: f64,
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
-        let has_oauth_session =
-            !self.has_direct_token().await && self.current_session_id().await.is_some();
-        let mut tried_oauth = false;
-
-        // When signed in solely via OAuth gateway (`motlysuana.org` or backup) and the track duration
-        // is already known full-length (> 34s), try the authenticated gateway first before anonymous api-v2.
-        // If duration is <= 34s (could be an unhydrated 30s Go+ stub), inspect api-v2 first to recover full_duration.
-        if has_oauth_session && duration_hint_secs > 34.0 {
-            tried_oauth = true;
-            if let Some(outcome) = try_stream_oauth_endpoint(
-                self,
-                track_id,
-                prefer_hq,
-                start_offset_secs,
-                duration_hint_secs,
-                sink,
-            )
-            .await
-            {
-                return Ok(outcome);
-            }
-        }
-
         let track_url = format!(
             "{SC_API_V2}/tracks/{}?access=playable,preview,blocked",
             track_id
@@ -1267,24 +1243,6 @@ impl SoundCloudClient {
             initial_transcodings = transcodings;
         } else if let Err(e) = track_res {
             last_err = e;
-        }
-
-        if !tried_oauth {
-            if let Some(mut outcome) = try_stream_oauth_endpoint(
-                self,
-                track_id,
-                prefer_hq,
-                start_offset_secs,
-                effective_duration_secs,
-                sink,
-            )
-            .await
-            {
-                if outcome.resolved_duration_secs.is_none() && effective_duration_secs > 1.0 {
-                    outcome.resolved_duration_secs = Some(effective_duration_secs);
-                }
-                return Ok(outcome);
-            }
         }
 
         if let Some(preview_outcome) = self

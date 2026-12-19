@@ -95,13 +95,9 @@ fn decode_b64_char(b: u8) -> Result<u8, String> {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL, NTSTATUS};
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
     use windows_sys::Win32::Security::Cryptography::{
-        BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptGenerateSymmetricKey,
-        BCryptOpenAlgorithmProvider, BCryptSetProperty, CryptProtectData, CryptUnprotectData,
-        BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
-        BCRYPT_CHAIN_MODE_GCM, BCRYPT_KEY_HANDLE, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     use super::{decode_base64, encode_base64, is_protected_secret, DPAPI_PREFIX};
@@ -170,158 +166,6 @@ mod imp {
         };
 
         Ok(plain_bytes)
-    }
-
-    struct AlgGuard(BCRYPT_ALG_HANDLE);
-    impl Drop for AlgGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    BCryptCloseAlgorithmProvider(self.0, 0);
-                }
-            }
-        }
-    }
-
-    struct KeyGuard(BCRYPT_KEY_HANDLE);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    BCryptDestroyKey(self.0);
-                }
-            }
-        }
-    }
-
-    fn nt_ok(status: NTSTATUS) -> bool {
-        status >= 0
-    }
-
-    /// Decrypts AES-256-GCM ciphertext using Windows CNG (`bcrypt.dll`) with zero extra crates.
-    pub fn decrypt_aes_256_gcm(
-        key: &[u8],
-        nonce: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        if key.len() != 32 {
-            return Err(format!("Expected 32-byte AES-256 key, got {}", key.len()));
-        }
-        if nonce.len() != 12 {
-            return Err(format!("Expected 12-byte GCM nonce, got {}", nonce.len()));
-        }
-        if tag.len() != 16 {
-            return Err(format!("Expected 16-byte GCM tag, got {}", tag.len()));
-        }
-
-        let mut alg_handle: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
-        let st = unsafe {
-            BCryptOpenAlgorithmProvider(
-                &mut alg_handle,
-                BCRYPT_AES_ALGORITHM,
-                std::ptr::null(),
-                0,
-            )
-        };
-        if !nt_ok(st) {
-            return Err(format!(
-                "BCryptOpenAlgorithmProvider failed (0x{:08x})",
-                st as u32
-            ));
-        }
-        let _alg = AlgGuard(alg_handle);
-
-        let mode_len_u16 = unsafe {
-            let mut n = 0usize;
-            while *BCRYPT_CHAIN_MODE_GCM.add(n) != 0 {
-                n += 1;
-            }
-            n + 1
-        };
-        let st = unsafe {
-            BCryptSetProperty(
-                alg_handle,
-                BCRYPT_CHAINING_MODE,
-                BCRYPT_CHAIN_MODE_GCM as *const u8,
-                (mode_len_u16 * 2) as u32,
-                0,
-            )
-        };
-        if !nt_ok(st) {
-            return Err(format!("BCryptSetProperty(GCM) failed (0x{:08x})", st as u32));
-        }
-
-        let mut key_handle: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
-        let st = unsafe {
-            BCryptGenerateSymmetricKey(
-                alg_handle,
-                &mut key_handle,
-                std::ptr::null_mut(),
-                0,
-                key.as_ptr(),
-                key.len() as u32,
-                0,
-            )
-        };
-        if !nt_ok(st) {
-            return Err(format!(
-                "BCryptGenerateSymmetricKey failed (0x{:08x})",
-                st as u32
-            ));
-        }
-        let _key = KeyGuard(key_handle);
-
-        let mut nonce_buf = nonce.to_vec();
-        let mut tag_buf = tag.to_vec();
-        let auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-            cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-            pbNonce: nonce_buf.as_mut_ptr(),
-            cbNonce: nonce_buf.len() as u32,
-            pbAuthData: std::ptr::null_mut(),
-            cbAuthData: 0,
-            pbTag: tag_buf.as_mut_ptr(),
-            cbTag: tag_buf.len() as u32,
-            pbMacContext: std::ptr::null_mut(),
-            cbMacContext: 0,
-            cbAAD: 0,
-            cbData: 0,
-            dwFlags: 0,
-        };
-
-        let mut output = vec![0u8; ciphertext.len()];
-        let mut out_len: u32 = 0;
-        let out_ptr = if output.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            output.as_mut_ptr()
-        };
-        let in_ptr = if ciphertext.is_empty() {
-            std::ptr::null()
-        } else {
-            ciphertext.as_ptr()
-        };
-
-        let st = unsafe {
-            BCryptDecrypt(
-                key_handle,
-                in_ptr,
-                ciphertext.len() as u32,
-                &auth_info as *const _ as *const core::ffi::c_void,
-                std::ptr::null_mut(),
-                0,
-                out_ptr,
-                output.len() as u32,
-                &mut out_len,
-                0,
-            )
-        };
-        if !nt_ok(st) {
-            return Err(format!("BCryptDecrypt(AES-GCM) failed (0x{:08x})", st as u32));
-        }
-        output.truncate(out_len as usize);
-        Ok(output)
     }
 
     pub fn protect_secret(plaintext: &str) -> Result<String, String> {
@@ -395,19 +239,6 @@ mod imp {
 mod imp {
     use super::is_protected_secret;
 
-    pub fn unprotect_bytes(_cipher: &[u8]) -> Result<Vec<u8>, String> {
-        Err("Windows DPAPI is unavailable on non-Windows platforms".to_string())
-    }
-
-    pub fn decrypt_aes_256_gcm(
-        _key: &[u8],
-        _nonce: &[u8],
-        _ciphertext: &[u8],
-        _tag: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        Err("Windows BCrypt AES-GCM is unavailable on non-Windows platforms".to_string())
-    }
-
     pub fn protect_secret(plaintext: &str) -> Result<String, String> {
         Ok(plaintext.to_string())
     }
@@ -428,21 +259,6 @@ pub fn protect_secret(plaintext: &str) -> Result<String, String> {
 /// Decrypts a persisted secret (`dpapi:v1:<base64>` on Windows) or returns legacy plaintext as-is.
 pub fn unprotect_secret(stored: &str) -> Result<String, String> {
     imp::unprotect_secret(stored)
-}
-
-/// Decrypts raw Windows DPAPI ciphertext bytes for the current user account.
-pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>, String> {
-    imp::unprotect_bytes(cipher)
-}
-
-/// Decrypts AES-256-GCM ciphertext (`12`-byte nonce, `16`-byte tag) via Windows CNG.
-pub fn decrypt_aes_256_gcm(
-    key: &[u8],
-    nonce: &[u8],
-    ciphertext: &[u8],
-    tag: &[u8],
-) -> Result<Vec<u8>, String> {
-    imp::decrypt_aes_256_gcm(key, nonce, ciphertext, tag)
 }
 
 #[cfg(test)]
@@ -484,90 +300,12 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn aes_256_gcm_decrypts_roundtrip_and_rejects_bad_tag() {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptEncrypt,
-            BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
-            BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-            BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
-            BCRYPT_CHAIN_MODE_GCM, BCRYPT_KEY_HANDLE,
-        };
-
-        let key = [0x42u8; 32];
-        let mut nonce = [0x11u8; 12];
-        let plaintext = b"2-298612-102030-ValidToken9999";
-        let mut ciphertext = vec![0u8; plaintext.len()];
-        let mut tag = [0u8; 16];
-
-        unsafe {
-            let mut alg: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
-            assert!(BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_AES_ALGORITHM, std::ptr::null(), 0) >= 0);
-            let mut mode_len = 0usize;
-            while *BCRYPT_CHAIN_MODE_GCM.add(mode_len) != 0 {
-                mode_len += 1;
-            }
-            assert!(
-                BCryptSetProperty(
-                    alg,
-                    BCRYPT_CHAINING_MODE,
-                    BCRYPT_CHAIN_MODE_GCM as *const u8,
-                    ((mode_len + 1) * 2) as u32,
-                    0
-                ) >= 0
-            );
-            let mut hkey: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
-            assert!(
-                BCryptGenerateSymmetricKey(
-                    alg,
-                    &mut hkey,
-                    std::ptr::null_mut(),
-                    0,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    0
-                ) >= 0
-            );
-            let auth = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-                cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-                dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-                pbNonce: nonce.as_mut_ptr(),
-                cbNonce: nonce.len() as u32,
-                pbAuthData: std::ptr::null_mut(),
-                cbAuthData: 0,
-                pbTag: tag.as_mut_ptr(),
-                cbTag: tag.len() as u32,
-                pbMacContext: std::ptr::null_mut(),
-                cbMacContext: 0,
-                cbAAD: 0,
-                cbData: 0,
-                dwFlags: 0,
-            };
-            let mut written = 0u32;
-            assert!(
-                BCryptEncrypt(
-                    hkey,
-                    plaintext.as_ptr(),
-                    plaintext.len() as u32,
-                    &auth as *const _ as *const core::ffi::c_void,
-                    std::ptr::null_mut(),
-                    0,
-                    ciphertext.as_mut_ptr(),
-                    ciphertext.len() as u32,
-                    &mut written,
-                    0
-                ) >= 0
-            );
-            assert_eq!(written as usize, plaintext.len());
-            BCryptDestroyKey(hkey);
-            BCryptCloseAlgorithmProvider(alg, 0);
-        }
-
-        let decrypted = decrypt_aes_256_gcm(&key, &nonce, &ciphertext, &tag)
-            .expect("valid AES-256-GCM ciphertext must decrypt");
-        assert_eq!(decrypted, plaintext);
-
-        let mut bad_tag = tag;
-        bad_tag[0] ^= 0xff;
-        assert!(decrypt_aes_256_gcm(&key, &nonce, &ciphertext, &bad_tag).is_err());
+    fn dpapi_protect_and_unprotect_roundtrips_oauth_token() {
+        let original = "2-298612-123456789-AbCdEfGhIjKlMnOp";
+        let sealed = protect_secret(original).expect("DPAPI protect_secret");
+        assert!(is_protected_secret(&sealed));
+        assert_ne!(sealed, original);
+        let unsealed = unprotect_secret(&sealed).expect("DPAPI unprotect_secret");
+        assert_eq!(unsealed, original);
     }
 }

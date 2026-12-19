@@ -100,8 +100,6 @@ pub struct Playlist {
     #[serde(default)]
     pub is_album: bool,
     #[serde(default)]
-    pub is_local: bool,
-    #[serde(default)]
     pub permalink_url: Option<String>,
     pub artwork_url: Option<String>,
     pub track_count: usize,
@@ -109,16 +107,30 @@ pub struct Playlist {
 }
 
 impl Playlist {
-    /// Returns the SoundCloud web URL for sharing/copying (absent on local-only playlists).
+    /// Returns the SoundCloud web URL for sharing/copying.
     pub fn share_url(&self) -> Option<String> {
-        if self.is_local {
-            return None;
-        }
         self.permalink_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+    }
+
+    /// Keeps `track_count` and cover `artwork_url` in sync after editing tracks.
+    pub fn sync_derived_fields(&mut self) {
+        self.track_count = self.tracks.len();
+        self.artwork_url = self.tracks.iter().find_map(|t| t.artwork_url.clone());
+    }
+
+    /// Moves a track within the playlist by `delta` (`-1` up, `+1` down).
+    pub fn move_track(&mut self, idx: usize, delta: isize) -> bool {
+        let target = idx as isize + delta;
+        if idx >= self.tracks.len() || target < 0 || (target as usize) >= self.tracks.len() {
+            return false;
+        }
+        self.tracks.swap(idx, target as usize);
+        self.sync_derived_fields();
+        true
     }
 }
 
@@ -130,31 +142,18 @@ pub enum ForYouTab {
     RecentlyPlayed,
 }
 
-/// How a recommended mix or station card resolves its tracks on click/play.
+/// How a recommended mix, album, or playlist card resolves its tracks on click/play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecommendedPlaylistSource {
-    /// Official SoundCloud Discover system playlist (`/system-playlists/{urn}`),
-    /// e.g. `soundcloud:system-playlists:artist-stations:{id}` or `track-stations:{id}`
-    /// or personalized `/mixed-selections` system mixes.
-    SystemPlaylist {
-        urn: String,
-        fallback_track_id: Option<u64>,
-        fallback_artist_id: Option<u64>,
-    },
-    /// Regular SoundCloud playlist (`/playlists/{id}`).
+    /// Official SoundCloud system playlist (`/system-playlists/{urn}`),
+    /// e.g. `soundcloud:system-playlists:personalized-tracks::...`, `discovery:...`,
+    /// `artist-stations:...`, or `track-stations:...`.
+    SystemPlaylist { urn: String },
+    /// Regular SoundCloud playlist or album (`/playlists/{id}`).
     SoundCloudPlaylist,
-    /// Pre-built Made-for-you mix (already populated with tracks).
-    CuratedMix,
-    /// Track radio built from official `track-stations` with `/tracks/{seed}/related` fallback.
-    TrackStation { seed_track_id: u64 },
-    /// Artist mix built from official `artist-stations` with artist top tracks + related fallback.
-    ArtistMix {
-        artist_id: u64,
-        seed_track_id: u64,
-    },
 }
 
-/// Recommended station or mix card for "More of what you like".
+/// Recommended mix, playlist, or album card returned by SoundCloud Home endpoints.
 #[derive(Debug, Clone)]
 pub struct RecommendedPlaylist {
     pub playlist: Playlist,
@@ -162,12 +161,37 @@ pub struct RecommendedPlaylist {
     pub subtitle: Option<String>,
 }
 
-/// On-demand taste-based "More of what you like" payload (stations/mixes on top, tracks on bottom).
+/// Artist profile card returned inside a SoundCloud Home shelf.
+#[derive(Debug, Clone)]
+pub struct HomeArtist {
+    pub id: u64,
+    pub username: String,
+    pub avatar_url: Option<String>,
+}
+
+/// Actionable card inside a SoundCloud Home shelf.
+#[derive(Debug, Clone)]
+pub enum HomeItem {
+    Playlist(RecommendedPlaylist),
+    Track(Track),
+    Artist(HomeArtist),
+}
+
+/// Single horizontal shelf on the native SoundCloud Home screen
+/// (`Get back to it`, `Mixed for <username>`, `More of what you like`, etc.).
+#[derive(Debug, Clone)]
+pub struct HomeShelf {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub items: Vec<HomeItem>,
+}
+
+/// On-demand native SoundCloud Home payload (exact shelves + cloud play history tracks).
 #[derive(Debug, Clone, Default)]
 pub struct RecommendationsData {
-    pub playlists: Vec<RecommendedPlaylist>,
-    pub tracks: Vec<Track>,
-    pub basis_label: Option<String>,
+    pub shelves: Vec<HomeShelf>,
+    pub recent_tracks: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,14 +209,6 @@ pub enum ProfileTab {
     Reposts,
     Playlists,
     Likes,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PlaylistFilter {
-    #[default]
-    All,
-    Local,
-    Cloud,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,19 +335,11 @@ pub enum AppEvent {
     AuthVerified {
         user: User,
         client_id: Option<String>,
+        token: Option<String>,
     },
-    AuthFailed(String),
-    OAuthLoginUrlReady {
-        auth_url: String,
-        #[allow(dead_code)]
-        api_host: String,
-        flow_gen: u64,
-    },
-    OAuthSessionCompleted {
-        session_id: String,
-        api_host: String,
-        user: User,
-        flow_gen: u64,
+    AuthFailed {
+        error: String,
+        from_saved_session: bool,
     },
     SearchResults {
         tracks: Vec<Track>,
@@ -496,4 +504,54 @@ pub enum AppEvent {
     },
     UpdateCheckCompleted(crate::api::updates::UpdateStatus),
     AudioEnded,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: u64, art: Option<&str>) -> Track {
+        Track {
+            id,
+            urn: format!("soundcloud:tracks:{id}"),
+            title: format!("Song {id}"),
+            artist: "Artist".to_string(),
+            artist_id: Some(7),
+            artist_urn: Some("soundcloud:users:7".to_string()),
+            artist_avatar_url: None,
+            duration_ms: 180_000,
+            artwork_url: art.map(str::to_string),
+            permalink_url: None,
+            track_authorization: None,
+            is_go_plus: false,
+            liked: false,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn playlist_move_track_and_sync_derived_fields() {
+        let mut pl = Playlist {
+            id: 42,
+            title: "Cloud Mix".to_string(),
+            creator: "User".to_string(),
+            creator_id: Some(7),
+            is_album: false,
+            permalink_url: Some("https://soundcloud.com/user/sets/cloud-mix".to_string()),
+            artwork_url: None,
+            track_count: 0,
+            tracks: vec![
+                sample_track(1, Some("https://img/1.jpg")),
+                sample_track(2, Some("https://img/2.jpg")),
+            ],
+        };
+        pl.sync_derived_fields();
+        assert_eq!(pl.track_count, 2);
+        assert_eq!(pl.artwork_url.as_deref(), Some("https://img/1.jpg"));
+        assert!(pl.move_track(1, -1));
+        assert_eq!(pl.tracks[0].id, 2);
+        assert_eq!(pl.artwork_url.as_deref(), Some("https://img/2.jpg"));
+        assert!(!pl.move_track(0, -1));
+        assert!(!pl.move_track(1, 1));
+    }
 }

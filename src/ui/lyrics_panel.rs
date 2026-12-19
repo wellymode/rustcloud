@@ -3,6 +3,8 @@
 
 use egui::{pos2, vec2, Align, Color32, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 
+use crate::config::Language;
+use crate::i18n::tr;
 use crate::models::{LyricsState, Track};
 use crate::ui::icons;
 use crate::ui::theme::{
@@ -27,6 +29,7 @@ pub fn show_lyrics_panel(
     manual_artist: &mut String,
     manual_title: &mut String,
     last_scrolled_line: &mut Option<usize>,
+    lang: Language,
     pal: &Palette,
 ) -> LyricsPanelOutput {
     let mut out = LyricsPanelOutput {
@@ -53,23 +56,23 @@ pub fn show_lyrics_panel(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.label(
-                RichText::new("Lyrics")
+                RichText::new(tr(lang, "Lyrics", "Текст"))
                     .font(semibold(14.0))
                     .color(TEXT_PRIMARY),
             );
 
             match state {
                 LyricsState::Loaded(data) if data.is_synced() => {
-                    mono_tag(ui, "Synced", HQ_GREEN, pal);
+                    mono_tag(ui, tr(lang, "Synced", "Синхр."), HQ_GREEN, pal);
                 }
                 LyricsState::Loaded(data) if data.instrumental => {
-                    mono_tag(ui, "Instrumental", TEXT_SECONDARY, pal);
+                    mono_tag(ui, tr(lang, "Instrumental", "Инструментал"), TEXT_SECONDARY, pal);
                 }
                 LyricsState::Loaded(_) => {
-                    mono_tag(ui, "Plain", TEXT_SECONDARY, pal);
+                    mono_tag(ui, tr(lang, "Plain", "Текст"), TEXT_SECONDARY, pal);
                 }
                 LyricsState::Loading => {
-                    mono_tag(ui, "Loading", TEXT_MUTED, pal);
+                    mono_tag(ui, tr(lang, "Loading", "Загрузка"), TEXT_MUTED, pal);
                 }
                 _ => {}
             }
@@ -80,7 +83,7 @@ pub fn show_lyrics_panel(
                     vec2(28.0, 28.0),
                     false,
                     false,
-                    "Close lyrics (Ctrl+L)",
+                    tr(lang, "Close lyrics (Ctrl+L)", "Закрыть текст (Ctrl+L)"),
                     pal,
                     |p, c, col| {
                         icons::draw_close(p, c, col);
@@ -92,7 +95,15 @@ pub fn show_lyrics_panel(
                 }
 
                 if current_track.is_some()
-                    && ui_button(ui, "Edit", false, *edit_open, 28.0, pal).clicked()
+                    && ui_button(
+                        ui,
+                        tr(lang, "Edit", "Изм."),
+                        false,
+                        *edit_open,
+                        28.0,
+                        pal,
+                    )
+                    .clicked()
                 {
                     *edit_open = !*edit_open;
                 }
@@ -107,13 +118,17 @@ pub fn show_lyrics_panel(
             .inner_margin(egui::Margin::symmetric(20, 16))
             .show(ui, |ui| {
                 let avail = ui.available_width();
-                ui.label(RichText::new("Artist").font(regular(11.0)).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(tr(lang, "Artist", "Исполнитель"))
+                        .font(regular(11.0))
+                        .color(TEXT_MUTED),
+                );
                 ui.add_space(4.0);
                 let r1 = styled_text_input(
                     ui,
                     "lyrics_artist_input",
                     manual_artist,
-                    "Artist name",
+                    tr(lang, "Artist name", "Имя исполнителя"),
                     avail,
                     32.0,
                     false,
@@ -122,13 +137,17 @@ pub fn show_lyrics_panel(
                     pal,
                 );
                 ui.add_space(8.0);
-                ui.label(RichText::new("Title").font(regular(11.0)).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(tr(lang, "Title", "Название"))
+                        .font(regular(11.0))
+                        .color(TEXT_MUTED),
+                );
                 ui.add_space(4.0);
                 let r2 = styled_text_input(
                     ui,
                     "lyrics_title_input",
                     manual_title,
-                    "Track title",
+                    tr(lang, "Track title", "Название трека"),
                     avail,
                     32.0,
                     false,
@@ -139,7 +158,17 @@ pub fn show_lyrics_panel(
                 ui.add_space(12.0);
                 let submit = (r1.lost_focus() || r2.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui_button(ui, "Find lyrics", true, false, 32.0, pal).clicked() || submit {
+                if ui_button(
+                    ui,
+                    tr(lang, "Find lyrics", "Найти текст"),
+                    true,
+                    false,
+                    32.0,
+                    pal,
+                )
+                .clicked()
+                    || submit
+                {
                     out.manual_search = Some((manual_artist.clone(), manual_title.clone()));
                 }
             });
@@ -154,15 +183,19 @@ pub fn show_lyrics_panel(
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("No track playing")
+                RichText::new(tr(lang, "No track playing", "Ничего не играет"))
                     .font(semibold(13.0))
                     .color(TEXT_SECONDARY),
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Synced lyrics appear here during playback")
-                    .font(regular(12.0))
-                    .color(TEXT_MUTED),
+                RichText::new(tr(
+                    lang,
+                    "Synced lyrics appear here during playback",
+                    "Синхронизированный текст появится во время воспроизведения",
+                ))
+                .font(regular(12.0))
+                .color(TEXT_MUTED),
             );
         });
         return out;
@@ -202,7 +235,7 @@ pub fn show_lyrics_panel(
             ui.add_space(32.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("Loading lyrics...")
+                    RichText::new(tr(lang, "Loading lyrics...", "Загрузка текста..."))
                         .font(regular(12.0))
                         .color(TEXT_MUTED),
                 );
@@ -212,18 +245,31 @@ pub fn show_lyrics_panel(
             ui.add_space(32.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("No lyrics found")
+                    RichText::new(tr(lang, "No lyrics found", "Текст не найден"))
                         .font(semibold(13.0))
                         .color(TEXT_SECONDARY),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Try searching by clean artist and title")
-                        .font(regular(12.0))
-                        .color(TEXT_MUTED),
+                    RichText::new(tr(
+                        lang,
+                        "Try searching by clean artist and title",
+                        "Попробуйте указать чистого исполнителя и название",
+                    ))
+                    .font(regular(12.0))
+                    .color(TEXT_MUTED),
                 );
                 ui.add_space(16.0);
-                if ui_button(ui, "Edit query", false, false, 32.0, pal).clicked() {
+                if ui_button(
+                    ui,
+                    tr(lang, "Edit query", "Изменить запрос"),
+                    false,
+                    false,
+                    32.0,
+                    pal,
+                )
+                .clicked()
+                {
                     *edit_open = true;
                 }
             });
@@ -234,9 +280,13 @@ pub fn show_lyrics_panel(
                 .inner_margin(egui::Margin::symmetric(20, 8))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Could not load lyrics")
-                            .font(semibold(13.0))
-                            .color(ERROR_RED),
+                        RichText::new(tr(
+                            lang,
+                            "Could not load lyrics",
+                            "Не удалось загрузить текст",
+                        ))
+                        .font(semibold(13.0))
+                        .color(ERROR_RED),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -251,7 +301,7 @@ pub fn show_lyrics_panel(
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Instrumental")
+                        RichText::new(tr(lang, "Instrumental", "Инструментал"))
                             .font(semibold(13.0))
                             .color(TEXT_SECONDARY),
                     );

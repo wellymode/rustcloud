@@ -35,14 +35,6 @@ pub fn resolve_effective_backdrop_mode(
     }
 }
 
-/// Opens the OS settings page where system transparency effects can be toggled.
-pub fn open_system_transparency_settings() {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = webbrowser::open("ms-settings:personalization-colors");
-    }
-}
-
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::c_void;
