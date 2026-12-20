@@ -502,3 +502,29 @@ pub fn draw_link(p: &Painter, c: Pos2, r: f32, color: Color32) {
     // Center interlocking bridge
     p.line_segment([pt(-0.34, 0.0), pt(0.34, 0.0)], s);
 }
+
+/// Crisp geometric download-to-tray glyph (1.35px stroke, optically balanced with `draw_link`).
+pub fn draw_download(p: &Painter, c: Pos2, r: f32, color: Color32) {
+    let s = Stroke::new(LINE_STROKE, color);
+    let top_y = c.y - r * 0.72;
+    let tip_y = c.y + r * 0.24;
+    p.line_segment([pos2(c.x, top_y), pos2(c.x, tip_y)], s);
+
+    let ah = r * 0.42;
+    p.line_segment([pos2(c.x - ah, tip_y - ah), pos2(c.x, tip_y)], s);
+    p.line_segment([pos2(c.x + ah, tip_y - ah), pos2(c.x, tip_y)], s);
+
+    let lx = c.x - r * 0.72;
+    let rx = c.x + r * 0.72;
+    let tray_top = c.y + r * 0.40;
+    let tray_bot = c.y + r * 0.72;
+    p.add(Shape::line(
+        vec![
+            pos2(lx, tray_top),
+            pos2(lx, tray_bot),
+            pos2(rx, tray_bot),
+            pos2(rx, tray_top),
+        ],
+        s,
+    ));
+}

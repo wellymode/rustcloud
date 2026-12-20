@@ -71,9 +71,15 @@ pub fn show_recommendations(
                 let mut go_back = false;
                 let mut play_all = false;
                 let mut save_cloud = false;
+                let mut toggle_like_pl = false;
                 let mut copy_pl_url: Option<String> = None;
                 let mut open_creator: Option<u64> = None;
                 let pl_share_url = pl.share_url();
+                let is_regular_sc_pl =
+                    rec.source == RecommendedPlaylistSource::SoundCloudPlaylist;
+                let is_owned = app.is_owned_cloud_playlist(&pl);
+                let is_saved = app.is_playlist_saved(pl.id);
+                let save_busy = app.is_playlist_like_busy(pl.id);
 
                 egui::Frame::NONE
                     .fill(pal.bg_inner_header)
@@ -99,19 +105,48 @@ pub fn show_recommendations(
                                 play_all = true;
                             }
 
-                            if app.user.is_some()
-                                && !pl.tracks.is_empty()
-                                && ui_button(
-                                    ui,
-                                    tr(lang, "Save to playlists", "В мои плейлисты"),
-                                    false,
-                                    false,
-                                    32.0,
-                                    pal,
-                                )
-                                .clicked()
-                            {
-                                save_cloud = true;
+                            if app.user.is_some() && !is_owned {
+                                if is_regular_sc_pl {
+                                    let lbl = if save_busy {
+                                        tr(lang, "Saving...", "Сохранение...")
+                                    } else if is_saved {
+                                        tr(lang, "Saved in playlists", "В плейлистах")
+                                    } else {
+                                        tr(lang, "Save to playlists", "В мои плейлисты")
+                                    };
+                                    let tip = if is_saved {
+                                        tr(
+                                            lang,
+                                            "Remove from your playlists",
+                                            "Убрать из моих плейлистов",
+                                        )
+                                    } else {
+                                        tr(
+                                            lang,
+                                            "Add this playlist to your SoundCloud library",
+                                            "Добавить этот плейлист в вашу библиотеку SoundCloud",
+                                        )
+                                    };
+                                    if ui_button(ui, lbl, false, is_saved, 32.0, pal)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                        && !save_busy
+                                    {
+                                        toggle_like_pl = true;
+                                    }
+                                } else if !pl.tracks.is_empty()
+                                    && ui_button(
+                                        ui,
+                                        tr(lang, "Save to playlists", "В мои плейлисты"),
+                                        false,
+                                        false,
+                                        32.0,
+                                        pal,
+                                    )
+                                    .clicked()
+                                {
+                                    save_cloud = true;
+                                }
                             }
 
                             if let Some(ref url) = pl_share_url {
@@ -181,6 +216,9 @@ pub fn show_recommendations(
                 if let Some(url) = copy_pl_url {
                     app.copy_link(ctx, &url);
                 }
+                if toggle_like_pl {
+                    app.toggle_playlist_saved(pl.clone());
+                }
                 if save_cloud && !pl.tracks.is_empty() {
                     app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
                 }
@@ -209,6 +247,7 @@ pub fn show_recommendations(
 
                 let mut play_idx: Option<usize> = None;
                 let mut toggle_like: Option<(u64, bool)> = None;
+                let mut download_track: Option<Track> = None;
                 let mut copy_link_url: Option<String> = None;
                 let mut enqueue_track: Option<Track> = None;
                 let mut pick_playlist_track: Option<Track> = None;
@@ -232,6 +271,7 @@ pub fn show_recommendations(
                                 TrackRowMode::Standard,
                                 TrackRowMeta {
                                     is_loading: loading_id == Some(track.id),
+                                    is_downloading: app.downloading_track_ids.contains(&track.id),
                                     ..TrackRowMeta::default()
                                 },
                                 lang,
@@ -242,6 +282,9 @@ pub fn show_recommendations(
                             }
                             if act.toggle_like {
                                 toggle_like = Some((track.id, !track.liked));
+                            }
+                            if act.download {
+                                download_track = Some(track.clone());
                             }
                             if act.copy_link {
                                 copy_link_url = track.share_url();
@@ -265,6 +308,9 @@ pub fn show_recommendations(
                 }
                 if let Some((tid, liked)) = toggle_like {
                     app.toggle_like(tid, liked);
+                }
+                if let Some(track) = download_track {
+                    app.prompt_download_track(track);
                 }
                 if let Some(url) = copy_link_url {
                     app.copy_link(ctx, &url);
@@ -707,6 +753,7 @@ pub fn show_recommendations(
 
         let mut play_idx: Option<usize> = None;
         let mut toggle_like: Option<(u64, bool)> = None;
+        let mut download_track: Option<Track> = None;
         let mut copy_link_url: Option<String> = None;
         let mut enqueue_track: Option<Track> = None;
         let mut pick_playlist_track: Option<Track> = None;
@@ -730,6 +777,7 @@ pub fn show_recommendations(
                         TrackRowMode::Standard,
                         TrackRowMeta {
                             is_loading: loading_id == Some(track.id),
+                            is_downloading: app.downloading_track_ids.contains(&track.id),
                             ..TrackRowMeta::default()
                         },
                         lang,
@@ -740,6 +788,9 @@ pub fn show_recommendations(
                     }
                     if act.toggle_like {
                         toggle_like = Some((track.id, !track.liked));
+                    }
+                    if act.download {
+                        download_track = Some(track.clone());
                     }
                     if act.copy_link {
                         copy_link_url = track.share_url();
@@ -762,6 +813,9 @@ pub fn show_recommendations(
         }
         if let Some((tid, liked)) = toggle_like {
             app.toggle_like(tid, liked);
+        }
+        if let Some(track) = download_track {
+            app.prompt_download_track(track);
         }
         if let Some(url) = copy_link_url {
             app.copy_link(ctx, &url);
@@ -1574,6 +1628,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut download_track: Option<Track> = None;
     let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
@@ -1598,6 +1653,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
                     TrackRowMode::Standard,
                     TrackRowMeta {
                         is_loading: loading_id == Some(track.id),
+                        is_downloading: app.downloading_track_ids.contains(&track.id),
                         ..TrackRowMeta::default()
                     },
                     lang,
@@ -1608,6 +1664,9 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.download {
+                    download_track = Some(track.clone());
                 }
                 if act.copy_link {
                     copy_link_url = track.share_url();
@@ -1646,6 +1705,9 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(track) = download_track {
+        app.prompt_download_track(track);
     }
     if let Some(url) = copy_link_url {
         app.copy_link(ctx, &url);
@@ -1950,6 +2012,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
 
     let mut play_display_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut download_track: Option<Track> = None;
     let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
@@ -1984,6 +2047,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                         reposter_id: item.reposter_id,
                         age_label: age.as_deref(),
                         is_loading: loading_id == Some(item.track.id),
+                        is_downloading: app.downloading_track_ids.contains(&item.track.id),
                     },
                     lang,
                     pal,
@@ -1993,6 +2057,9 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 }
                 if act.toggle_like {
                     toggle_like = Some((item.track.id, !item.track.liked));
+                }
+                if act.download {
+                    download_track = Some(item.track.clone());
                 }
                 if act.copy_link {
                     copy_link_url = item.track.share_url();
@@ -2033,6 +2100,9 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(track) = download_track {
+        app.prompt_download_track(track);
     }
     if let Some(url) = copy_link_url {
         app.copy_link(ctx, &url);
@@ -2204,6 +2274,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut download_track: Option<Track> = None;
     let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
@@ -2228,6 +2299,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                     TrackRowMode::Standard,
                     TrackRowMeta {
                         is_loading: loading_id == Some(track.id),
+                        is_downloading: app.downloading_track_ids.contains(&track.id),
                         ..TrackRowMeta::default()
                     },
                     lang,
@@ -2238,6 +2310,9 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.download {
+                    download_track = Some(track.clone());
                 }
                 if act.copy_link {
                     copy_link_url = track.share_url();
@@ -2275,6 +2350,9 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
     }
+    if let Some(track) = download_track {
+        app.prompt_download_track(track);
+    }
     if let Some(url) = copy_link_url {
         app.copy_link(ctx, &url);
     }
@@ -2308,6 +2386,8 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             let mut commit_rename = false;
             let mut confirm_delete = false;
             let mut open_creator: Option<u64> = None;
+            let mut remove_saved_pl = false;
+            let remove_saved_busy = app.is_playlist_like_busy(pl.id);
 
             egui::Frame::NONE
                 .fill(pal.bg_inner_header)
@@ -2403,25 +2483,43 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                                 app.delete_playlist_confirm = true;
                                 app.rename_playlist_open = false;
                             }
-                        } else if let Some(cid) = pl.creator_id {
-                            let lbl = format!("{} {}", tr(lang, "by", "от"), pl.creator);
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(lbl)
-                                        .font(regular(12.0))
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .frame(false),
-                            );
-                            if resp.clicked() {
-                                open_creator = Some(cid);
-                            }
                         } else {
-                            ui.label(
-                                RichText::new(format!("{} {}", tr(lang, "by", "от"), pl.creator))
+                            if app.user.is_some() {
+                                let lbl = if remove_saved_busy {
+                                    tr(lang, "Removing...", "Удаление...")
+                                } else {
+                                    tr(lang, "Remove from playlists", "Убрать из плейлистов")
+                                };
+                                if ui_button(ui, lbl, false, false, 32.0, pal).clicked()
+                                    && !remove_saved_busy
+                                {
+                                    remove_saved_pl = true;
+                                }
+                            }
+                            if let Some(cid) = pl.creator_id {
+                                let lbl = format!("{} {}", tr(lang, "by", "от"), pl.creator);
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .font(regular(12.0))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                );
+                                if resp.clicked() {
+                                    open_creator = Some(cid);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        tr(lang, "by", "от"),
+                                        pl.creator
+                                    ))
                                     .font(regular(12.0))
                                     .color(TEXT_SECONDARY),
-                            );
+                                );
+                            }
                         }
                     });
 
@@ -2486,6 +2584,10 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             }
             if confirm_delete {
                 app.delete_playlist(pl.id);
+                return;
+            }
+            if remove_saved_pl {
+                app.toggle_playlist_saved(pl.clone());
                 return;
             }
             if commit_rename {
@@ -2559,6 +2661,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
 
             let mut play_idx: Option<usize> = None;
             let mut toggle_like: Option<(u64, bool)> = None;
+            let mut download_track: Option<Track> = None;
             let mut copy_link_url: Option<String> = None;
             let mut enqueue_track: Option<Track> = None;
             let mut pick_playlist_track: Option<Track> = None;
@@ -2592,6 +2695,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                             mode,
                             TrackRowMeta {
                                 is_loading: loading_id == Some(track.id),
+                                is_downloading: app.downloading_track_ids.contains(&track.id),
                                 ..TrackRowMeta::default()
                             },
                             lang,
@@ -2602,6 +2706,9 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                         }
                         if act.toggle_like {
                             toggle_like = Some((track.id, !track.liked));
+                        }
+                        if act.download {
+                            download_track = Some(track.clone());
                         }
                         if act.copy_link {
                             copy_link_url = track.share_url();
@@ -2632,6 +2739,9 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             }
             if let Some((tid, liked)) = toggle_like {
                 app.toggle_like(tid, liked);
+            }
+            if let Some(track) = download_track {
+                app.prompt_download_track(track);
             }
             if let Some(url) = copy_link_url {
                 app.copy_link(ctx, &url);
@@ -3051,6 +3161,7 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     let mut play_idx: Option<usize> = None;
     let mut remove_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut download_track: Option<Track> = None;
     let mut copy_link_url: Option<String> = None;
     let mut pick_playlist_track: Option<Track> = None;
     let mut open_artist: Option<u64> = None;
@@ -3073,6 +3184,7 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                     TrackRowMode::Queue,
                     TrackRowMeta {
                         is_loading: loading_queue_idx == Some(idx),
+                        is_downloading: app.downloading_track_ids.contains(&track.id),
                         ..TrackRowMeta::default()
                     },
                     lang,
@@ -3086,6 +3198,9 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.download {
+                    download_track = Some(track.clone());
                 }
                 if act.copy_link {
                     copy_link_url = track.share_url();
@@ -3107,6 +3222,9 @@ pub fn show_queue(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(track) = download_track {
+        app.prompt_download_track(track);
     }
     if let Some(url) = copy_link_url {
         app.copy_link(ctx, &url);
@@ -3682,6 +3800,31 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     }
                                 }
                             });
+
+                        card_divider(ui, pal);
+
+                        let dl_dir = crate::download::resolve_download_dir(&app.cfg);
+                        let dl_dir_str = dl_dir.to_string_lossy().into_owned();
+                        setting_row(
+                            ui,
+                            tr(lang, "Track downloads", "Скачивание треков"),
+                            Some(&dl_dir_str),
+                            148.0,
+                            |ui| {
+                                if ui_button(
+                                    ui,
+                                    tr(lang, "Open folder", "Открыть папку"),
+                                    false,
+                                    false,
+                                    32.0,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    app.open_download_folder();
+                                }
+                            },
+                        );
                     });
 
                     // ── Equalizer ──────────────────────────────────────────────

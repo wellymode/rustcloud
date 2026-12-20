@@ -468,10 +468,24 @@ pub enum AppEvent {
     },
     CloudPlaylistDeleted(u64),
     CloudPlaylistDeleteFailed(String),
+    PlaylistLikeToggled {
+        playlist: Playlist,
+        liked: bool,
+        error: Option<String>,
+    },
     LikeToggleFailed {
         track_id: u64,
         revert_to: bool,
         error: String,
+    },
+    TrackSavePathPicked {
+        track: Track,
+        selection: Option<crate::platform::SaveDialogSelection>,
+    },
+    TrackDownloadFinished {
+        track_id: u64,
+        title: String,
+        result: Result<std::path::PathBuf, String>,
     },
     TrackBuffering {
         generation: u64,

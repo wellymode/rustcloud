@@ -7,13 +7,14 @@ use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
-use crate::api::catalog::RawUserDto;
+use crate::api::catalog::{normalize_nfc, RawUserDto};
 use crate::api::history::TrackPlaybackMeta;
 use crate::api::hls_crypto::{
     decrypt_aes128_cbc_pkcs7, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
     unwrap_mpeg_ts_audio, HlsKeyDirective,
 };
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
+use crate::config::DownloadFormatPreference;
 use crate::models::StreamQuality;
 
 const HLS_PREFETCH_SEGMENTS: usize = 2;
@@ -49,6 +50,38 @@ pub struct Transcoding {
 #[derive(Debug, Deserialize)]
 struct TrackMedia {
     transcodings: Option<Vec<Transcoding>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadPublisherMetaDto {
+    artist: Option<String>,
+    album_title: Option<String>,
+    release_title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadTrackMetaDto {
+    title: Option<String>,
+    genre: Option<String>,
+    release_date: Option<String>,
+    display_date: Option<String>,
+    created_at: Option<String>,
+    artwork_url: Option<String>,
+    permalink_url: Option<String>,
+    publisher_metadata: Option<DownloadPublisherMetaDto>,
+    user: Option<RawUserDto>,
+}
+
+/// Enriched track metadata fetched on demand before writing embedded audio tags.
+#[derive(Debug, Clone, Default)]
+pub struct TrackExtraMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub release_date: Option<String>,
+    pub artwork_url: Option<String>,
+    pub permalink_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +256,92 @@ fn transcoding_priority(t: &Transcoding, prefer_hq: bool, prefer_hls_for_seek: b
         1
     };
     (quality_rank, protocol_rank)
+}
+
+fn transcoding_priority_for_format(
+    t: &Transcoding,
+    prefer_hq: bool,
+    format_pref: DownloadFormatPreference,
+) -> (u8, u8) {
+    if format_pref == DownloadFormatPreference::Auto {
+        return transcoding_priority(t, prefer_hq, false);
+    }
+
+    let preset = t.preset.as_deref().unwrap_or("");
+    let is_hq_flag = t.quality.as_deref() == Some("hq");
+    let proto = t
+        .format
+        .as_ref()
+        .and_then(|f| f.protocol.as_deref())
+        .unwrap_or("");
+    let is_progressive = is_progressive_protocol(proto);
+    let is_aes = proto == "encrypted-hls" || t.url.contains("/encrypted-hls");
+
+    let quality_rank = match format_pref {
+        DownloadFormatPreference::Auto => unreachable!(),
+        DownloadFormatPreference::Mp3 => {
+            if preset.starts_with("mp3_") {
+                0
+            } else if preset == "aac_256k" || is_hq_flag {
+                1
+            } else if preset == "aac_160k" {
+                2
+            } else if preset.starts_with("opus_") {
+                3
+            } else {
+                4
+            }
+        }
+        DownloadFormatPreference::M4a => {
+            if preset == "aac_256k" || is_hq_flag {
+                0
+            } else if preset == "aac_160k" {
+                1
+            } else if preset.starts_with("aac_") {
+                2
+            } else if preset.starts_with("mp3_") {
+                3
+            } else if preset.starts_with("opus_") {
+                4
+            } else {
+                5
+            }
+        }
+        DownloadFormatPreference::Opus => {
+            if preset.starts_with("opus_") {
+                0
+            } else if preset == "aac_256k" || is_hq_flag {
+                1
+            } else if preset == "aac_160k" {
+                2
+            } else if preset.starts_with("mp3_") {
+                3
+            } else {
+                4
+            }
+        }
+    };
+
+    let protocol_rank = if is_aes {
+        2
+    } else if is_progressive {
+        0
+    } else {
+        1
+    };
+    (quality_rank, protocol_rank)
+}
+
+fn rank_transcodings_for_format(
+    transcodings: &[Transcoding],
+    prefer_hq: bool,
+    format_pref: DownloadFormatPreference,
+) -> Vec<&Transcoding> {
+    let mut candidates = rank_transcodings_inner(transcodings, prefer_hq, false);
+    if format_pref != DownloadFormatPreference::Auto {
+        candidates.sort_by_key(|t| transcoding_priority_for_format(t, prefer_hq, format_pref));
+    }
+    candidates
 }
 
 #[cfg(test)]
@@ -1184,6 +1303,171 @@ impl SoundCloudClient {
         None
     }
 
+    /// Fetches enriched track metadata (album, genre, release date, original artwork URL)
+    /// for embedding inside downloaded audio files.
+    pub async fn fetch_track_download_metadata(
+        &self,
+        track_id: u64,
+    ) -> Result<TrackExtraMeta, String> {
+        let track_url = format!("{SC_API_V2}/tracks/{track_id}?access=playable,preview,blocked");
+        let dto: DownloadTrackMetaDto = self.api_request_json(Method::GET, &track_url).await?;
+
+        let title = dto
+            .title
+            .as_deref()
+            .map(normalize_nfc)
+            .filter(|s| !s.is_empty());
+
+        let pub_artist = dto
+            .publisher_metadata
+            .as_ref()
+            .and_then(|p| p.artist.as_deref())
+            .map(normalize_nfc)
+            .filter(|s| !s.is_empty());
+        let uploader = dto
+            .user
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .map(normalize_nfc)
+            .filter(|s| !s.is_empty());
+        let artist = pub_artist.or(uploader);
+
+        let album = dto
+            .publisher_metadata
+            .as_ref()
+            .and_then(|p| p.album_title.as_deref().or(p.release_title.as_deref()))
+            .map(normalize_nfc)
+            .filter(|s| !s.is_empty());
+
+        let genre = dto
+            .genre
+            .as_deref()
+            .map(normalize_nfc)
+            .filter(|s| !s.is_empty());
+
+        let release_date = dto
+            .release_date
+            .as_deref()
+            .or(dto.display_date.as_deref())
+            .or(dto.created_at.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let artwork_url = dto
+            .artwork_url
+            .as_deref()
+            .or_else(|| dto.user.as_ref().and_then(|u| u.avatar_url.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let permalink_url = dto
+            .permalink_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        Ok(TrackExtraMeta {
+            title,
+            artist,
+            album,
+            genre,
+            release_date,
+            artwork_url,
+            permalink_url,
+        })
+    }
+
+    /// Streams a complete full-length track from byte 0 into `sink`, preferring the user's
+    /// chosen audio format (`Auto`, `Mp3`, `M4a`, or `Opus`) without falling back to 30s previews.
+    pub async fn download_track_stream(
+        &self,
+        track_id: u64,
+        prefer_hq: bool,
+        format_pref: DownloadFormatPreference,
+        duration_hint_secs: f64,
+        sink: &dyn StreamSink,
+    ) -> Result<OffsetStreamOutcome, String> {
+        let track_url = format!("{SC_API_V2}/tracks/{track_id}?access=playable,preview,blocked");
+        let track: ResolvedTrackDto = self.api_request_json(Method::GET, &track_url).await?;
+
+        let effective_duration_secs = track
+            .full_duration
+            .filter(|&d| d > 0)
+            .map(|d| (d as f64 / 1000.0).max(duration_hint_secs))
+            .or_else(|| {
+                track
+                    .duration
+                    .filter(|&d| d > 0)
+                    .map(|d| (d as f64 / 1000.0).max(duration_hint_secs))
+            })
+            .unwrap_or(duration_hint_secs);
+
+        let transcodings = track
+            .media
+            .and_then(|m| m.transcodings)
+            .unwrap_or_default();
+        let ranked = rank_transcodings_for_format(&transcodings, prefer_hq, format_pref);
+        if ranked.is_empty() {
+            return Err("Full track is unavailable (Go+ / DRM or preview only)".to_string());
+        }
+
+        let auth = track.track_authorization.as_deref();
+        let mut last_err = "All transcodings failed".to_string();
+
+        for t in ranked {
+            let media_url = match self
+                .resolve_transcoding_media_url_inner(&t.url, auth, true)
+                .await
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            if is_preview_url(&media_url) {
+                last_err = "Skipped 30s preview transcoding".to_string();
+                continue;
+            }
+            let proto = t
+                .format
+                .as_ref()
+                .and_then(|f| f.protocol.as_deref())
+                .unwrap_or("");
+            let res = if is_progressive_protocol(proto) {
+                stream_progressive_from_offset(
+                    &self.media_http,
+                    &media_url,
+                    0.0,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                .map(|(s, c)| (s, c, None))
+            } else {
+                stream_hls_from_offset(self, &media_url, 0.0, effective_duration_secs, sink).await
+            };
+
+            match res {
+                Ok((_start, is_complete_from_zero, hls_dur)) => {
+                    let resolved_duration_secs = hls_dur
+                        .or_else(|| (effective_duration_secs > 1.0).then_some(effective_duration_secs));
+                    return Ok(OffsetStreamOutcome {
+                        quality: quality_for_transcoding(t),
+                        is_complete_from_zero,
+                        resolved_duration_secs,
+                    });
+                }
+                Err(e) => last_err = e,
+            }
+        }
+
+        Err(last_err)
+    }
+
     /// Resolves a track's highest-quality available stream from `start_offset_secs`
     /// (`0.0` for full download, or mid-track HLS segment / HTTP byte-range for instant seek),
     /// using direct SoundCloud `api-v2` transcodings.
@@ -1563,5 +1847,23 @@ seg1.m4s
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].preset.as_deref(), Some("mp3_0_0"));
         assert_eq!(ranked[1].preset.as_deref(), Some("aac_160k"));
+    }
+
+    #[test]
+    fn rank_transcodings_for_format_respects_mp3_m4a_and_opus_choices() {
+        let items = vec![
+            mk_transcoding("mp3_1_0", "progressive", Some("sq"), false),
+            mk_transcoding("aac_256k", "hls", Some("hq"), false),
+            mk_transcoding("opus_0_0", "hls", Some("sq"), false),
+        ];
+
+        let mp3_first = rank_transcodings_for_format(&items, true, DownloadFormatPreference::Mp3);
+        assert_eq!(mp3_first[0].preset.as_deref(), Some("mp3_1_0"));
+
+        let m4a_first = rank_transcodings_for_format(&items, false, DownloadFormatPreference::M4a);
+        assert_eq!(m4a_first[0].preset.as_deref(), Some("aac_256k"));
+
+        let opus_first = rank_transcodings_for_format(&items, true, DownloadFormatPreference::Opus);
+        assert_eq!(opus_first[0].preset.as_deref(), Some("opus_0_0"));
     }
 }

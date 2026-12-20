@@ -21,6 +21,7 @@ use crate::ui::theme::{
 pub struct TrackRowAction {
     pub play: bool,
     pub toggle_like: bool,
+    pub download: bool,
     pub copy_link: bool,
     pub add_to_queue: bool,
     pub add_to_playlist: bool,
@@ -48,6 +49,7 @@ pub struct TrackRowMeta<'a> {
     pub reposter_id: Option<u64>,
     pub age_label: Option<&'a str>,
     pub is_loading: bool,
+    pub is_downloading: bool,
 }
 
 /// True only when the pointer is inside `rect` AND no foreground popover/dropdown covers it.
@@ -731,13 +733,14 @@ pub fn track_row_with_meta(
     let right_pad = 12.0;
     let has_link = track.share_url().is_some();
     let link_w = if has_link { 32.0 } else { 0.0 };
+    let download_w = 32.0;
     let like_w = if can_like { 32.0 } else { 0.0 };
     let dur_w = 48.0;
     let mode_w = match mode {
         TrackRowMode::Standard | TrackRowMode::Queue => 64.0, // add-to-playlist + queue/remove
         TrackRowMode::EditablePlaylist { .. } => 88.0,        // up + down + remove
     };
-    let actions_w = right_pad + like_w + link_w + mode_w + dur_w + 16.0;
+    let actions_w = right_pad + like_w + link_w + download_w + mode_w + dur_w + 16.0;
 
     let play_rect = Rect::from_min_max(
         row_rect.left_top(),
@@ -1132,6 +1135,31 @@ pub fn track_row_with_meta(
                         ui.allocate_exact_size(vec2(82.0, 28.0), Sense::hover());
                     }
                 }
+            }
+
+            // Download track with metadata & cover art (visible on hover or while saving).
+            if hovered || meta.is_downloading {
+                let tip = if meta.is_downloading {
+                    tr(lang, "Downloading...", "Скачивание...")
+                } else {
+                    tr(lang, "Download track", "Скачать трек")
+                };
+                if ghost_icon_btn(
+                    ui,
+                    vec2(28.0, 28.0),
+                    meta.is_downloading,
+                    meta.is_downloading,
+                    tip,
+                    pal,
+                    |p, c, col| icons::draw_download(p, c, 5.6, col),
+                )
+                .clicked()
+                    && !meta.is_downloading
+                {
+                    action.download = true;
+                }
+            } else {
+                ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
             }
 
             // Copy SoundCloud link (revealed cleanly on row hover).

@@ -35,6 +35,17 @@ pub enum ThemeMode {
     CoverArt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadFormatPreference {
+    Mp3,
+    M4a,
+    Opus,
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -64,6 +75,10 @@ pub struct AppConfig {
     pub eq_no_clip: bool,
     #[serde(default)]
     pub eq_gains: [f32; 10],
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    #[serde(default)]
+    pub download_format: DownloadFormatPreference,
 }
 
 impl Default for AppConfig {
@@ -85,6 +100,8 @@ impl Default for AppConfig {
             eq_enabled: false,
             eq_no_clip: true,
             eq_gains: [0.0; 10],
+            download_dir: None,
+            download_format: DownloadFormatPreference::Auto,
         }
     }
 }

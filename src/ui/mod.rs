@@ -32,7 +32,10 @@ use crate::audio::{
     list_output_devices, AudioEngine, EqParams, HeadlessController, MediaAction, MediaController,
     PlayTrackRequest, PlaybackSnapshot,
 };
-use crate::config::{extract_smart_token, AppConfig, Language, ThemeMode, MIN_WINDOW_OPACITY};
+use crate::config::{
+    extract_smart_token, AppConfig, DownloadFormatPreference, Language, ThemeMode,
+    MIN_WINDOW_OPACITY,
+};
 use crate::i18n::{count_files, format_limit_label, plural_ru, tr};
 use crate::lyrics::{fetch_lyrics, normalize_soundcloud_meta};
 use crate::models::{
@@ -169,11 +172,17 @@ pub struct RustCloudApp {
     pub rename_playlist_name: String,
     pub delete_playlist_confirm: bool,
     pub playlist_exporting: bool,
+    playlist_like_busy: HashSet<u64>,
     pub queue_save_open: bool,
     pub queue_save_name: String,
     playlist_picker_track: Option<Track>,
     playlist_picker_new_name: String,
     playlist_picker_opened_this_frame: bool,
+
+    // On-demand track downloads (bounded concurrency, zero idle overhead)
+    pub downloading_track_ids: HashSet<u64>,
+    download_dialog_open: bool,
+    download_sem: Arc<tokio::sync::Semaphore>,
 
     // Disk cache stats cache (avoids fs::read_dir every frame in Settings)
     cache_stats_cached: (u64, usize),
@@ -429,11 +438,15 @@ impl RustCloudApp {
             rename_playlist_name: String::new(),
             delete_playlist_confirm: false,
             playlist_exporting: false,
+            playlist_like_busy: HashSet::new(),
             queue_save_open: false,
             queue_save_name: String::new(),
             playlist_picker_track: None,
             playlist_picker_new_name: String::new(),
             playlist_picker_opened_this_frame: false,
+            downloading_track_ids: HashSet::new(),
+            download_dialog_open: false,
+            download_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             cache_stats_cached: (0, 0),
             cache_stats_updated_at: -10.0,
             update_status: UpdateStatus::Idle,
@@ -559,6 +572,167 @@ impl RustCloudApp {
         self.user
             .as_ref()
             .is_some_and(|u| pl.creator_id == Some(u.id))
+    }
+
+    pub fn is_playlist_saved(&self, playlist_id: u64) -> bool {
+        self.playlists.iter().any(|p| p.id == playlist_id)
+    }
+
+    pub fn is_playlist_like_busy(&self, playlist_id: u64) -> bool {
+        self.playlist_like_busy.contains(&playlist_id)
+    }
+
+    pub fn is_track_downloading(&self, track_id: u64) -> bool {
+        self.downloading_track_ids.contains(&track_id)
+    }
+
+    fn format_playlist_api_error(&self, err: &str) -> String {
+        if crate::api::catalog::is_captcha_blocked_error(err) {
+            tr(
+                self.lang(),
+                "SoundCloud requires CAPTCHA verification in a browser for this action",
+                "SoundCloud требует пройти CAPTCHA в браузере для этого действия",
+            )
+            .to_string()
+        } else {
+            err.to_string()
+        }
+    }
+
+    /// Saves or removes another user's SoundCloud playlist/album via native `playlist_likes`
+    /// (`PUT/DELETE /users/{id}/playlist_likes/{playlist_id}`), syncing straight to Playlists.
+    pub fn toggle_playlist_saved(&mut self, playlist: Playlist) {
+        let Some(user_id) = self.user.as_ref().map(|u| u.id) else {
+            self.push_error(tr(
+                self.lang(),
+                "Sign in to save playlists",
+                "Войдите, чтобы сохранять плейлисты",
+            ));
+            return;
+        };
+        if self.is_owned_cloud_playlist(&playlist) || self.playlist_like_busy.contains(&playlist.id) {
+            return;
+        }
+        let want_liked = !self.is_playlist_saved(playlist.id);
+        let playlist_id = playlist.id;
+        self.playlist_like_busy.insert(playlist_id);
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            let err = client
+                .set_playlist_liked(user_id, playlist_id, want_liked)
+                .await
+                .err();
+            let _ = tx.send(AppEvent::PlaylistLikeToggled {
+                playlist,
+                liked: want_liked,
+                error: err,
+            });
+            wake();
+        });
+    }
+
+    /// Opens the native OS Save As dialog on a detached thread so the user can choose folder,
+    /// filename, and format (`Auto / MP3 / M4A / Opus`) without blocking UI or audio.
+    pub fn prompt_download_track(&mut self, track: Track) {
+        let lang = self.lang();
+        if self.downloading_track_ids.contains(&track.id) {
+            self.push_info(tr(lang, "Track is already downloading", "Трек уже скачивается"));
+            return;
+        }
+        if self.download_dialog_open {
+            return;
+        }
+        self.download_dialog_open = true;
+
+        let initial_dir = crate::download::resolve_download_dir(&self.cfg);
+        let suggested_stem = crate::download::sanitize_track_stem(&track.artist, &track.title);
+        let default_format = self.cfg.download_format;
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("save-track-dialog".into())
+            .spawn(move || {
+                let selection = crate::platform::pick_save_track_path(
+                    &initial_dir,
+                    &suggested_stem,
+                    default_format,
+                    lang,
+                );
+                let _ = tx.send(AppEvent::TrackSavePathPicked { track, selection });
+                wake();
+            });
+        if spawned.is_err() {
+            self.download_dialog_open = false;
+            self.push_error(tr(
+                lang,
+                "Failed to open save dialog",
+                "Не удалось открыть окно сохранения",
+            ));
+        }
+    }
+
+    fn start_track_download(
+        &mut self,
+        track: Track,
+        target_path: PathBuf,
+        format_pref: DownloadFormatPreference,
+    ) {
+        if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.cfg.download_dir = Some(parent.to_string_lossy().into_owned());
+        }
+        self.cfg.download_format = format_pref;
+        self.save_config();
+
+        let track_id = track.id;
+        let title = track.title.clone();
+        self.downloading_track_ids.insert(track_id);
+
+        let notice = match self.lang() {
+            Language::En => format!("Downloading: {title}..."),
+            Language::Ru => format!("Скачивание: {title}..."),
+        };
+        self.push_info(notice);
+
+        let client = self.client.clone();
+        let cache = self.audio.cache.clone();
+        let prefer_hq = self.cfg.prefer_hq;
+        let sem = self.download_sem.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+
+        self.rt.spawn(async move {
+            let result = match sem.acquire_owned().await {
+                Ok(_permit) => {
+                    crate::download::download_track_with_metadata(
+                        client,
+                        cache,
+                        track,
+                        prefer_hq,
+                        format_pref,
+                        target_path,
+                    )
+                    .await
+                }
+                Err(_) => Err("Download queue closed".to_string()),
+            };
+            let _ = tx.send(AppEvent::TrackDownloadFinished {
+                track_id,
+                title,
+                result,
+            });
+            wake();
+        });
+    }
+
+    pub fn open_download_folder(&mut self) {
+        let dir = crate::download::resolve_download_dir(&self.cfg);
+        if let Err(err) = crate::download::open_folder_in_file_manager(&dir) {
+            self.push_error(err);
+        }
     }
 
     pub fn cached_disk_usage(&mut self) -> (u64, usize) {
@@ -2720,9 +2894,10 @@ impl RustCloudApp {
                 }
                 AppEvent::CloudPlaylistCreateFailed(err) => {
                     self.playlist_exporting = false;
+                    let readable = self.format_playlist_api_error(&err);
                     let msg = match self.lang() {
-                        Language::En => format!("Playlist creation failed: {err}"),
-                        Language::Ru => format!("Не удалось создать плейлист: {err}"),
+                        Language::En => format!("Playlist creation failed: {readable}"),
+                        Language::Ru => format!("Не удалось создать плейлист: {readable}"),
                     };
                     self.push_error(msg);
                 }
@@ -2819,6 +2994,75 @@ impl RustCloudApp {
                         Language::Ru => format!("Ошибка удаления: {err}"),
                     };
                     self.push_error(msg);
+                }
+                AppEvent::PlaylistLikeToggled {
+                    playlist,
+                    liked,
+                    error,
+                } => {
+                    self.playlist_like_busy.remove(&playlist.id);
+                    if let Some(err) = error {
+                        let readable = self.format_playlist_api_error(&err);
+                        let msg = match self.lang() {
+                            Language::En => format!("Failed to update playlist: {readable}"),
+                            Language::Ru => format!("Не удалось обновить плейлист: {readable}"),
+                        };
+                        self.push_error(msg);
+                    } else if liked {
+                        let title = playlist.title.clone();
+                        self.playlists.retain(|p| p.id != playlist.id);
+                        self.playlists.insert(0, playlist);
+                        let msg = match self.lang() {
+                            Language::En => format!("Saved to playlists: {title}"),
+                            Language::Ru => format!("Добавлено в плейлисты: {title}"),
+                        };
+                        self.push_info(msg);
+                    } else {
+                        let title = playlist.title.clone();
+                        let pid = playlist.id;
+                        self.playlists.retain(|p| p.id != pid);
+                        if self.selected_playlist_id == Some(pid) {
+                            self.close_playlist_detail();
+                        }
+                        let msg = match self.lang() {
+                            Language::En => format!("Removed from playlists: {title}"),
+                            Language::Ru => format!("Убрано из плейлистов: {title}"),
+                        };
+                        self.push_info(msg);
+                    }
+                }
+                AppEvent::TrackSavePathPicked { track, selection } => {
+                    self.download_dialog_open = false;
+                    if let Some(sel) = selection {
+                        self.start_track_download(track, sel.path, sel.format);
+                    }
+                }
+                AppEvent::TrackDownloadFinished {
+                    track_id,
+                    title,
+                    result,
+                } => {
+                    self.downloading_track_ids.remove(&track_id);
+                    match result {
+                        Ok(path) => {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or(title);
+                            let msg = match self.lang() {
+                                Language::En => format!("Saved: {file_name}"),
+                                Language::Ru => format!("Сохранено: {file_name}"),
+                            };
+                            self.push_info(msg);
+                        }
+                        Err(err) => {
+                            let msg = match self.lang() {
+                                Language::En => format!("Download failed ({title}): {err}"),
+                                Language::Ru => format!("Ошибка скачивания ({title}): {err}"),
+                            };
+                            self.push_error(msg);
+                        }
+                    }
                 }
                 AppEvent::LikeToggleFailed {
                     track_id,
@@ -4075,6 +4319,7 @@ impl NativeApp for RustCloudApp {
                 let current = self.playing_track.as_ref();
                 let loading = self.pending_load.as_ref().map(|p| &p.track);
                 let eq_active = self.audio.eq_active();
+                let is_downloading = current.is_some_and(|t| self.is_track_downloading(t.id));
                 player_bar::show_player_bar(
                     ui,
                     ctx,
@@ -4094,6 +4339,7 @@ impl NativeApp for RustCloudApp {
                     self.eq_open,
                     eq_active,
                     self.user.is_some(),
+                    is_downloading,
                     &mut self.scrub_secs,
                     self.cfg.language,
                     &pal,
@@ -4124,6 +4370,11 @@ impl NativeApp for RustCloudApp {
         if bar_action.toggle_like {
             if let Some((id, liked)) = self.current_track().map(|t| (t.id, t.liked)) {
                 self.toggle_like(id, !liked);
+            }
+        }
+        if bar_action.download {
+            if let Some(track) = self.current_track().cloned() {
+                self.prompt_download_track(track);
             }
         }
         if bar_action.copy_link {

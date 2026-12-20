@@ -26,6 +26,7 @@ pub struct PlayerBarAction {
     pub cycle_repeat: bool,
     pub seek_to: Option<f64>,
     pub toggle_like: bool,
+    pub download: bool,
     pub copy_link: bool,
     pub add_to_playlist: bool,
     pub open_artist: Option<u64>,
@@ -56,6 +57,7 @@ pub fn show_player_bar(
     eq_open: bool,
     eq_active: bool,
     can_like: bool,
+    is_downloading: bool,
     scrub_secs: &mut Option<f64>,
     lang: Language,
     pal: &Palette,
@@ -68,6 +70,7 @@ pub fn show_player_bar(
         cycle_repeat: false,
         seek_to: None,
         toggle_like: false,
+        download: false,
         copy_link: false,
         add_to_playlist: false,
         open_artist: None,
@@ -92,8 +95,8 @@ pub fn show_player_bar(
     );
     let w = body.width();
     let col_gap = BAR_PAD;
-    let left_w = (w * 0.29).clamp(160.0, 324.0);
-    let right_w = (w * 0.28).clamp(168.0, 296.0);
+    let left_w = (w * 0.31).clamp(160.0, 356.0);
+    let right_w = (w * 0.27).clamp(168.0, 296.0);
 
     let left_rect = Rect::from_min_size(body.left_top(), vec2(left_w, body.height()));
     let right_rect =
@@ -119,13 +122,15 @@ pub fn show_player_bar(
 
             ui.add_space(12.0);
 
-            let show_pl_btn = current_track.is_some() && left_rect.width() >= 220.0;
+            let show_dl_btn = current_track.is_some() && left_rect.width() >= 216.0;
+            let show_pl_btn = current_track.is_some() && left_rect.width() >= 248.0;
             let show_link_btn = current_track
                 .and_then(|t| t.share_url())
                 .is_some()
-                && left_rect.width() >= 256.0;
+                && left_rect.width() >= 284.0;
             let btns_reserve = if current_track.is_some() {
                 (if can_like { 32.0 } else { 0.0 })
+                    + (if show_dl_btn { 32.0 } else { 0.0 })
                     + (if show_pl_btn { 32.0 } else { 0.0 })
                     + (if show_link_btn { 32.0 } else { 0.0 })
                     + 4.0
@@ -224,6 +229,29 @@ pub fn show_player_bar(
                     .clicked()
                     {
                         act.add_to_playlist = true;
+                    }
+                }
+
+                if show_dl_btn {
+                    ui.add_space(4.0);
+                    let dl_tip = if is_downloading {
+                        tr(lang, "Downloading...", "Скачивание...")
+                    } else {
+                        tr(lang, "Download track", "Скачать трек")
+                    };
+                    if ghost_icon_btn(
+                        ui,
+                        vec2(28.0, 28.0),
+                        is_downloading,
+                        is_downloading,
+                        dl_tip,
+                        pal,
+                        |p, c, col| icons::draw_download(p, c, 5.6, col),
+                    )
+                    .clicked()
+                        && !is_downloading
+                    {
+                        act.download = true;
                     }
                 }
 

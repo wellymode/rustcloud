@@ -4,6 +4,7 @@ mod api;
 mod artwork;
 mod audio;
 mod config;
+mod download;
 mod i18n;
 mod lyrics;
 mod models;

@@ -450,6 +450,22 @@ impl SoundCloudClient {
         self.api_send_empty(method, &url).await
     }
 
+    /// Likes or unlikes another user's SoundCloud playlist/album so it syncs natively into
+    /// `/users/{user_id}/playlists/liked_and_owned` without cloning via `POST /playlists`.
+    pub async fn set_playlist_liked(
+        &self,
+        user_id: u64,
+        playlist_id: u64,
+        liked: bool,
+    ) -> Result<(), String> {
+        if !self.has_direct_token().await {
+            return Err("Sign in to save playlists".to_string());
+        }
+        let url = format!("{SC_API_V2}/users/{user_id}/playlist_likes/{playlist_id}");
+        let method = if liked { Method::PUT } else { Method::DELETE };
+        self.api_send_empty(method, &url).await
+    }
+
     pub async fn fetch_playlists(&self, user_id: u64) -> Result<Vec<Playlist>, String> {
         let url = format!(
             "{SC_API_V2}/users/{user_id}/playlists/liked_and_owned?limit=50&linked_partitioning=1"
@@ -636,6 +652,14 @@ impl SoundCloudClient {
     }
 }
 
+/// Detects DataDome anti-bot CAPTCHA responses returned by SoundCloud on restricted writes.
+pub fn is_captcha_blocked_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("captcha-delivery.com")
+        || lower.contains("datadome")
+        || (lower.contains("403") && lower.contains("captcha"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +742,13 @@ mod tests {
             pls[0].share_url().as_deref(),
             Some("https://soundcloud.com/dj/sets/late-night-cloud")
         );
+    }
+
+    #[test]
+    fn captcha_error_detector_matches_datadome_403() {
+        assert!(is_captcha_blocked_error(
+            r#"HTTP 403 Forbidden: {"url":"https://geo.captcha-delivery.com/captcha/?initialCid=abc"}"#
+        ));
+        assert!(!is_captcha_blocked_error("HTTP 500 Internal Server Error"));
     }
 }

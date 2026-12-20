@@ -1,5 +1,50 @@
-//! Lightweight native Windows UI helpers (window restore/focus and DWM frosted-glass
-//! backdrop blur) with zero additional crates.
+//! Lightweight native Windows UI helpers (window restore/focus, DWM frosted-glass
+//! backdrop blur, and native Save As dialog via `comdlg32.dll`) with zero additional crates.
+
+use std::path::PathBuf;
+
+use crate::config::DownloadFormatPreference;
+
+/// Result chosen by the user in the native Save As track dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveDialogSelection {
+    pub path: PathBuf,
+    pub format: DownloadFormatPreference,
+}
+
+/// Resolves the final `(path, format)` chosen from a Save As dialog's 1-based filter index
+/// (`1 = Auto`, `2 = MP3`, `3 = M4A`, `4 = Opus`) and any extension typed by the user.
+pub fn resolve_save_dialog_choice(
+    raw_path: PathBuf,
+    filter_index: u32,
+) -> SaveDialogSelection {
+    let ext_lower = raw_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let filter_fmt = match filter_index {
+        2 => DownloadFormatPreference::Mp3,
+        3 => DownloadFormatPreference::M4a,
+        4 => DownloadFormatPreference::Opus,
+        _ => DownloadFormatPreference::Auto,
+    };
+
+    let format = match filter_fmt {
+        DownloadFormatPreference::Auto => match ext_lower.as_deref() {
+            Some("mp3") => DownloadFormatPreference::Mp3,
+            Some("m4a" | "mp4" | "aac") => DownloadFormatPreference::M4a,
+            Some("opus" | "ogg") => DownloadFormatPreference::Opus,
+            _ => DownloadFormatPreference::Auto,
+        },
+        explicit => explicit,
+    };
+
+    SaveDialogSelection {
+        path: raw_path,
+        format,
+    }
+}
 
 /// Native compositor state for the top-level window background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +93,9 @@ mod win {
         DWM_BB_ENABLE, DWM_BLURBEHIND,
     };
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleA, GetProcAddress, LoadLibraryA,
+    };
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -56,7 +103,10 @@ mod win {
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
     };
 
-    use super::WindowBackdropMode;
+    use super::{resolve_save_dialog_choice, SaveDialogSelection, WindowBackdropMode};
+    use crate::config::{DownloadFormatPreference, Language};
+    use std::path::{Path, PathBuf};
+    use std::ptr::null;
 
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_DISABLED: u32 = 0;
@@ -270,11 +320,162 @@ mod win {
             SetForegroundWindow(h);
         }
     }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    #[repr(C)]
+    pub(super) struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: isize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    type GetSaveFileNameWFn = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Opens the native Windows Save As dialog (`comdlg32.dll!GetSaveFileNameW`) with format
+    /// filters (`Auto`, `MP3`, `M4A / AAC HQ`, `Opus`). Returns `None` if cancelled.
+    pub fn pick_save_track_path(
+        initial_dir: &Path,
+        suggested_stem: &str,
+        default_format: DownloadFormatPreference,
+        lang: Language,
+    ) -> Option<SaveDialogSelection> {
+        let _ = std::fs::create_dir_all(initial_dir);
+
+        let title_str = match lang {
+            Language::En => "Save track as",
+            Language::Ru => "Сохранить трек как",
+        };
+        let auto_label = match lang {
+            Language::En => "Best available quality (Auto)",
+            Language::Ru => "Лучшее качество (Авто)",
+        };
+        let filter_raw = format!(
+            "{auto_label}\0*.*\0MP3 Audio (*.mp3)\0*.mp3\0M4A / AAC HQ (*.m4a)\0*.m4a\0Opus Audio (*.opus)\0*.opus\0\0"
+        );
+        let filter_w: Vec<u16> = filter_raw.encode_utf16().collect();
+        let title_w = to_wide_nul(title_str);
+        let init_dir_str = initial_dir.to_string_lossy();
+        let init_dir_w = to_wide_nul(&init_dir_str);
+
+        let initial_filter_index = match default_format {
+            DownloadFormatPreference::Auto => 1,
+            DownloadFormatPreference::Mp3 => 2,
+            DownloadFormatPreference::M4a => 3,
+            DownloadFormatPreference::Opus => 4,
+        };
+        let def_ext_w = match default_format {
+            DownloadFormatPreference::Mp3 => Some(to_wide_nul("mp3")),
+            DownloadFormatPreference::M4a => Some(to_wide_nul("m4a")),
+            DownloadFormatPreference::Opus => Some(to_wide_nul("opus")),
+            DownloadFormatPreference::Auto => None,
+        };
+
+        let mut file_buf = vec![0u16; 4096];
+        let initial_name = match default_format {
+            DownloadFormatPreference::Mp3 => format!("{suggested_stem}.mp3"),
+            DownloadFormatPreference::M4a => format!("{suggested_stem}.m4a"),
+            DownloadFormatPreference::Opus => format!("{suggested_stem}.opus"),
+            DownloadFormatPreference::Auto => suggested_stem.to_string(),
+        };
+        let max_name = file_buf.len() - 1;
+        for (dst, src) in file_buf
+            .iter_mut()
+            .zip(initial_name.encode_utf16().take(max_name))
+        {
+            *dst = src;
+        }
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: initial_filter_index,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: init_dir_w.as_ptr(),
+            lpstr_title: title_w.as_ptr(),
+            flags: OFN_EXPLORER
+                | OFN_OVERWRITEPROMPT
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_HIDEREADONLY,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_w.as_ref().map_or(null(), |v| v.as_ptr()),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe {
+            let dll = LoadLibraryA(b"comdlg32.dll\0".as_ptr());
+            if dll.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(dll, b"GetSaveFileNameW\0".as_ptr())?;
+            let func: GetSaveFileNameWFn = std::mem::transmute(proc);
+            func(&mut ofn) != 0
+        };
+        if !ok {
+            return None;
+        }
+
+        let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let chosen = String::from_utf16_lossy(&file_buf[..nul_pos]);
+        let trimmed = chosen.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(resolve_save_dialog_choice(
+            PathBuf::from(trimmed),
+            ofn.n_filter_index,
+        ))
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod stub {
-    use super::WindowBackdropMode;
+    use std::path::{Path, PathBuf};
+
+    use super::{resolve_save_dialog_choice, SaveDialogSelection, WindowBackdropMode};
+    use crate::config::{DownloadFormatPreference, Language};
 
     pub fn is_system_transparency_enabled() -> bool {
         true
@@ -282,17 +483,59 @@ mod stub {
     pub fn apply_dark_mode_chrome(_hwnd: isize) {}
     pub fn set_window_backdrop_mode(_hwnd: isize, _mode: WindowBackdropMode) {}
     pub fn restore_and_focus_hwnd(_hwnd: isize) {}
+
+    pub fn pick_save_track_path(
+        initial_dir: &Path,
+        suggested_stem: &str,
+        default_format: DownloadFormatPreference,
+        _lang: Language,
+    ) -> Option<SaveDialogSelection> {
+        let _ = std::fs::create_dir_all(initial_dir);
+        let default_name = match default_format {
+            DownloadFormatPreference::Mp3 => format!("{suggested_stem}.mp3"),
+            DownloadFormatPreference::M4a => format!("{suggested_stem}.m4a"),
+            DownloadFormatPreference::Opus => format!("{suggested_stem}.opus"),
+            DownloadFormatPreference::Auto => suggested_stem.to_string(),
+        };
+        let fallback_path = initial_dir.join(&default_name);
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--filename",
+                &fallback_path.to_string_lossy(),
+                "--file-filter=Best quality (Auto) | *",
+                "--file-filter=MP3 (*.mp3) | *.mp3",
+                "--file-filter=M4A / AAC (*.m4a) | *.m4a",
+                "--file-filter=Opus (*.opus) | *.opus",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(resolve_save_dialog_choice(PathBuf::from(s), 1));
+                }
+            }
+            return None;
+        }
+        Some(SaveDialogSelection {
+            path: fallback_path,
+            format: default_format,
+        })
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub use stub::{
-    apply_dark_mode_chrome, is_system_transparency_enabled, restore_and_focus_hwnd,
-    set_window_backdrop_mode,
+    apply_dark_mode_chrome, is_system_transparency_enabled, pick_save_track_path,
+    restore_and_focus_hwnd, set_window_backdrop_mode,
 };
 #[cfg(target_os = "windows")]
 pub use win::{
-    apply_dark_mode_chrome, is_system_transparency_enabled, restore_and_focus_hwnd,
-    set_window_backdrop_mode,
+    apply_dark_mode_chrome, is_system_transparency_enabled, pick_save_track_path,
+    restore_and_focus_hwnd, set_window_backdrop_mode,
 };
 
 #[cfg(test)]
@@ -353,5 +596,23 @@ mod tests {
         set_window_backdrop_mode(0, WindowBackdropMode::FrostedBlur);
         set_window_backdrop_mode(0, WindowBackdropMode::TransparentOnly);
         set_window_backdrop_mode(0, WindowBackdropMode::Opaque);
+    }
+
+    #[test]
+    fn save_dialog_choice_maps_filter_index_and_typed_extension() {
+        let auto_mp3 = resolve_save_dialog_choice(PathBuf::from("C:/Music/song.mp3"), 1);
+        assert_eq!(auto_mp3.format, DownloadFormatPreference::Mp3);
+
+        let explicit_opus = resolve_save_dialog_choice(PathBuf::from("C:/Music/song"), 4);
+        assert_eq!(explicit_opus.format, DownloadFormatPreference::Opus);
+
+        let explicit_m4a = resolve_save_dialog_choice(PathBuf::from("C:/Music/song.m4a"), 3);
+        assert_eq!(explicit_m4a.format, DownloadFormatPreference::M4a);
+
+        let pure_auto = resolve_save_dialog_choice(PathBuf::from("C:/Music/song"), 1);
+        assert_eq!(pure_auto.format, DownloadFormatPreference::Auto);
+
+        #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+        assert_eq!(std::mem::size_of::<win::OpenFileNameW>(), 152);
     }
 }

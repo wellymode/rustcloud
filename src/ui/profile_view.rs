@@ -642,6 +642,7 @@ fn show_profile_track_list(
 
     let mut play_idx: Option<usize> = None;
     let mut toggle_like: Option<(u64, bool)> = None;
+    let mut download_track: Option<Track> = None;
     let mut copy_link_url: Option<String> = None;
     let mut enqueue_track: Option<Track> = None;
     let mut pick_playlist_track: Option<Track> = None;
@@ -674,6 +675,7 @@ fn show_profile_track_list(
                         reposter_id: None,
                         age_label: age.as_deref(),
                         is_loading: loading_id == Some(track.id),
+                        is_downloading: app.downloading_track_ids.contains(&track.id),
                     },
                     lang,
                     pal,
@@ -683,6 +685,9 @@ fn show_profile_track_list(
                 }
                 if act.toggle_like {
                     toggle_like = Some((track.id, !track.liked));
+                }
+                if act.download {
+                    download_track = Some(track.clone());
                 }
                 if act.copy_link {
                     copy_link_url = track.share_url();
@@ -719,6 +724,9 @@ fn show_profile_track_list(
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
+    }
+    if let Some(track) = download_track {
+        app.prompt_download_track(track);
     }
     if let Some(url) = copy_link_url {
         app.copy_link(ctx, &url);
@@ -908,9 +916,12 @@ fn show_artist_playlist_detail(
     }
 
     let mut play_all = false;
-    let mut save_cloud = false;
+    let mut toggle_save_pl = false;
     let mut copy_pl_url: Option<String> = None;
     let pl_share_url = pl.share_url();
+    let is_owned = app.is_owned_cloud_playlist(&pl);
+    let is_saved = app.is_playlist_saved(pl.id);
+    let save_busy = app.is_playlist_like_busy(pl.id);
     egui::Frame::NONE
         .fill(pal.bg_inner_header)
         .inner_margin(egui::Margin::symmetric(20, 12))
@@ -922,19 +933,30 @@ fn show_artist_playlist_detail(
                 {
                     play_all = true;
                 }
-                if app.user.is_some()
-                    && !pl.tracks.is_empty()
-                    && ui_button(
-                        ui,
-                        tr(lang, "Save to playlists", "В мои плейлисты"),
-                        false,
-                        false,
-                        32.0,
-                        pal,
-                    )
-                    .clicked()
-                {
-                    save_cloud = true;
+                if app.user.is_some() && !is_owned {
+                    let lbl = if save_busy {
+                        tr(lang, "Saving...", "Сохранение...")
+                    } else if is_saved {
+                        tr(lang, "Saved in playlists", "В плейлистах")
+                    } else {
+                        tr(lang, "Save to playlists", "В мои плейлисты")
+                    };
+                    let tip = if is_saved {
+                        tr(lang, "Remove from your playlists", "Убрать из моих плейлистов")
+                    } else {
+                        tr(
+                            lang,
+                            "Add this playlist to your SoundCloud library",
+                            "Добавить этот плейлист в вашу библиотеку SoundCloud",
+                        )
+                    };
+                    if ui_button(ui, lbl, false, is_saved, 32.0, pal)
+                        .on_hover_text(tip)
+                        .clicked()
+                        && !save_busy
+                    {
+                        toggle_save_pl = true;
+                    }
                 }
                 if let Some(ref url) = pl_share_url {
                     if ghost_icon_btn(
@@ -962,8 +984,8 @@ fn show_artist_playlist_detail(
     if play_all && !pl.tracks.is_empty() {
         app.play_from_list_with_context(pl.tracks.clone(), 0, PlayContext::playlist(pl.id));
     }
-    if save_cloud && !pl.tracks.is_empty() {
-        app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
+    if toggle_save_pl {
+        app.toggle_playlist_saved(pl.clone());
     }
     if let Some(url) = copy_pl_url {
         app.copy_link(ctx, &url);
