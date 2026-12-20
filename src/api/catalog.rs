@@ -67,6 +67,35 @@ struct TrackLikesResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct TrackLikeIdsResponse {
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
+    collection: Vec<u64>,
+    next_href: Option<String>,
+}
+
+pub const MAX_LIKED_TRACK_IDS: usize = 20_000;
+
+fn parse_liked_ids_page(
+    out: &mut HashSet<u64>,
+    resp: TrackLikeIdsResponse,
+    cap: usize,
+) -> Option<String> {
+    for id in resp.collection {
+        if out.len() >= cap {
+            return None;
+        }
+        if id > 0 {
+            out.insert(id);
+        }
+    }
+    if out.len() >= cap {
+        None
+    } else {
+        resp.next_href.filter(|h| !h.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct RawPlaylistDto {
     #[serde(default)]
     pub id: u64,
@@ -387,6 +416,26 @@ impl SoundCloudClient {
         Ok((tracks, resp.next_href))
     }
 
+    pub async fn fetch_liked_track_ids(&self) -> Result<HashSet<u64>, String> {
+        if !self.has_direct_token().await {
+            return Ok(HashSet::new());
+        }
+        let mut ids = HashSet::new();
+        let mut next_url = Some(format!(
+            "{SC_API_V2}/me/track_likes/ids?limit=5000&linked_partitioning=1"
+        ));
+        let mut pages = 0usize;
+        while let Some(url) = next_url {
+            if pages >= 6 || ids.len() >= MAX_LIKED_TRACK_IDS {
+                break;
+            }
+            let resp: TrackLikeIdsResponse = self.api_request_json(Method::GET, &url).await?;
+            next_url = parse_liked_ids_page(&mut ids, resp, MAX_LIKED_TRACK_IDS);
+            pages += 1;
+        }
+        Ok(ids)
+    }
+
     pub async fn set_track_liked(
         &self,
         user_id: u64,
@@ -626,6 +675,28 @@ mod tests {
 
         assert!(map_raw_track(preview_dto, false).unwrap().is_go_plus);
         assert!(map_raw_track(blocked_dto, false).unwrap().is_go_plus);
+    }
+
+    #[test]
+    fn parse_liked_ids_page_dedups_and_enforces_cap() {
+        let mut out = HashSet::new();
+        let p1: TrackLikeIdsResponse = serde_json::from_str(
+            r#"{"collection": [10, 20, 0, 20], "next_href": "https://api-v2.soundcloud.com/me/track_likes/ids?offset=1"}"#,
+        )
+        .unwrap();
+        let next = parse_liked_ids_page(&mut out, p1, 3);
+        assert!(next.is_some());
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&10) && out.contains(&20));
+
+        let p2: TrackLikeIdsResponse = serde_json::from_str(
+            r#"{"collection": [30, 40], "next_href": "https://api-v2.soundcloud.com/me/track_likes/ids?offset=2"}"#,
+        )
+        .unwrap();
+        let next2 = parse_liked_ids_page(&mut out, p2, 3);
+        assert!(next2.is_none());
+        assert_eq!(out.len(), 3);
+        assert!(out.contains(&30));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -7,6 +7,8 @@ use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
+use crate::api::catalog::RawUserDto;
+use crate::api::history::TrackPlaybackMeta;
 use crate::api::hls_crypto::{
     decrypt_aes128_cbc_pkcs7, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
     unwrap_mpeg_ts_audio, HlsKeyDirective,
@@ -25,6 +27,7 @@ pub trait StreamSink: Send + Sync {
     fn on_stream_origin(&self, _start_secs: f64, _complete_from_zero: bool) {}
     fn on_resolved_duration(&self, _duration_secs: f64) {}
     fn on_preview_mode(&self, _duration_secs: f64) {}
+    fn on_track_telemetry(&self, _meta: TrackPlaybackMeta) {}
     fn on_reset(&self);
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String>;
 }
@@ -50,12 +53,41 @@ struct TrackMedia {
 
 #[derive(Debug, Deserialize)]
 struct ResolvedTrackDto {
+    urn: Option<String>,
     duration: Option<u64>,
     full_duration: Option<u64>,
     policy: Option<String>,
     monetization_model: Option<String>,
     media: Option<TrackMedia>,
     track_authorization: Option<String>,
+    user: Option<RawUserDto>,
+}
+
+fn resolved_owner_urn(user: Option<&RawUserDto>) -> Option<String> {
+    let u = user?;
+    u.urn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| u.id.map(|id| format!("soundcloud:users:{id}")))
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+}
+
+pub(crate) fn rank_transcodings_for_telemetry(
+    transcodings: &[Transcoding],
+    prefer_hq: bool,
+) -> Option<&Transcoding> {
+    rank_transcodings_inner(transcodings, prefer_hq, false)
+        .into_iter()
+        .next()
+        .or_else(|| rank_preview_transcodings(transcodings).into_iter().next())
+        .or_else(|| transcodings.first())
 }
 
 #[derive(Debug, Deserialize)]
@@ -992,6 +1024,8 @@ impl SoundCloudClient {
 
     async fn try_stream_preview_candidates(
         &self,
+        track_id: u64,
+        base_telemetry: &TrackPlaybackMeta,
         candidates: &[&Transcoding],
         track_auth: Option<&str>,
         send_auth: bool,
@@ -1005,6 +1039,7 @@ impl SoundCloudClient {
             0.0
         };
         for t in candidates {
+            let resolve_started = Instant::now();
             let Ok(media_url) = self
                 .resolve_transcoding_media_url_inner(&t.url, track_auth, send_auth)
                 .await
@@ -1016,6 +1051,19 @@ impl SoundCloudClient {
                 .as_ref()
                 .and_then(|f| f.protocol.as_deref())
                 .unwrap_or("");
+            let mut telemetry = base_telemetry.clone();
+            telemetry.track_id = track_id;
+            if let Some(auth) = track_auth.filter(|s| !s.is_empty()) {
+                if telemetry.track_authorization.is_none() {
+                    telemetry.track_authorization = Some(auth.to_string());
+                }
+            }
+            telemetry.preset = t.preset.clone();
+            telemetry.quality = t.quality.clone();
+            telemetry.protocol = (!proto.is_empty()).then(|| proto.to_string());
+            telemetry.media_host = extract_url_host(&media_url);
+            telemetry.startup_latency_ms = resolve_started.elapsed().as_millis().clamp(50, 5000) as u64;
+            sink.on_track_telemetry(telemetry);
             sink.on_preview_mode(preview_dur_secs);
             let res = if is_progressive_protocol(proto) {
                 stream_progressive_from_offset_inner(
@@ -1055,6 +1103,7 @@ impl SoundCloudClient {
     async fn try_stream_preview_fallback(
         &self,
         track_id: u64,
+        base_telemetry: &TrackPlaybackMeta,
         initial_transcodings: &[Transcoding],
         initial_auth: Option<&str>,
         initial_doc_dur_ms: Option<u64>,
@@ -1070,6 +1119,8 @@ impl SoundCloudClient {
         if !initial_previews.is_empty() {
             if let Some(outcome) = self
                 .try_stream_preview_candidates(
+                    track_id,
+                    base_telemetry,
                     &initial_previews,
                     initial_auth,
                     true,
@@ -1092,6 +1143,16 @@ impl SoundCloudClient {
                     .filter(|&ms| (5_000..=45_000).contains(&ms))
                     .map(|ms| ms as f64 / 1000.0)
                     .unwrap_or(hint_secs);
+                let mut anon_telemetry = base_telemetry.clone();
+                if anon_telemetry.track_owner_urn.is_none() {
+                    anon_telemetry.track_owner_urn = resolved_owner_urn(anon_track.user.as_ref());
+                }
+                if anon_telemetry.policy.is_none() {
+                    anon_telemetry.policy = anon_track.policy.clone();
+                }
+                if anon_telemetry.monetization_model.is_none() {
+                    anon_telemetry.monetization_model = anon_track.monetization_model.clone();
+                }
                 let anon_list = anon_track
                     .media
                     .and_then(|m| m.transcodings)
@@ -1103,6 +1164,8 @@ impl SoundCloudClient {
                 if !anon_previews.is_empty() {
                     if let Some(outcome) = self
                         .try_stream_preview_candidates(
+                            track_id,
+                            &anon_telemetry,
                             &anon_previews,
                             anon_track.track_authorization.as_deref(),
                             false,
@@ -1132,6 +1195,7 @@ impl SoundCloudClient {
         duration_hint_secs: f64,
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
+        let resolve_started = Instant::now();
         let track_url = format!(
             "{SC_API_V2}/tracks/{}?access=playable,preview,blocked",
             track_id
@@ -1145,6 +1209,20 @@ impl SoundCloudClient {
         let mut initial_transcodings: Vec<Transcoding> = Vec::new();
         let mut initial_auth: Option<String> = None;
         let mut initial_dur_ms: Option<u64> = None;
+        let mut base_telemetry = TrackPlaybackMeta {
+            track_id,
+            track_urn: format!("soundcloud:tracks:{track_id}"),
+            track_owner_urn: None,
+            track_authorization: None,
+            duration_ms: (duration_hint_secs.max(0.0) * 1000.0).round() as u64,
+            policy: None,
+            monetization_model: None,
+            preset: None,
+            quality: None,
+            protocol: None,
+            media_host: None,
+            startup_latency_ms: 280,
+        };
 
         if let Ok(track) = track_res {
             initial_dur_ms = track.duration;
@@ -1157,6 +1235,23 @@ impl SoundCloudClient {
                     effective_duration_secs = d as f64 / 1000.0;
                 }
             }
+
+            base_telemetry.track_urn = track
+                .urn
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("soundcloud:tracks:{track_id}"));
+            base_telemetry.track_owner_urn = resolved_owner_urn(track.user.as_ref());
+            base_telemetry.track_authorization = track
+                .track_authorization
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+            base_telemetry.duration_ms = track
+                .full_duration
+                .filter(|&d| d > 0)
+                .or(track.duration)
+                .unwrap_or((effective_duration_secs.max(0.0) * 1000.0).round() as u64);
+            base_telemetry.policy = track.policy.clone();
+            base_telemetry.monetization_model = track.monetization_model.clone();
 
             let transcodings = track
                 .media
@@ -1206,6 +1301,14 @@ impl SoundCloudClient {
                     .as_ref()
                     .and_then(|f| f.protocol.as_deref())
                     .unwrap_or("");
+                let mut telemetry = base_telemetry.clone();
+                telemetry.preset = t.preset.clone();
+                telemetry.quality = t.quality.clone();
+                telemetry.protocol = (!proto.is_empty()).then(|| proto.to_string());
+                telemetry.media_host = extract_url_host(&media_url);
+                telemetry.startup_latency_ms =
+                    resolve_started.elapsed().as_millis().clamp(50, 5000) as u64;
+                sink.on_track_telemetry(telemetry);
                 let is_progressive = is_progressive_protocol(proto);
                 let res = if is_progressive {
                     stream_progressive_from_offset(
@@ -1248,6 +1351,7 @@ impl SoundCloudClient {
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
                 track_id,
+                &base_telemetry,
                 &initial_transcodings,
                 initial_auth.as_deref(),
                 initial_dur_ms,

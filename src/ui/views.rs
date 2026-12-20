@@ -6,6 +6,7 @@ use egui::{
 };
 
 use crate::api::feed::MAX_FEED_ITEMS;
+use crate::api::history::PlayContext;
 use crate::api::updates::{UpdateStatus, APP_VERSION};
 use crate::config::{Language, ThemeMode, CACHE_LIMIT_PRESETS_MB, MIN_WINDOW_OPACITY};
 use crate::i18n::{
@@ -184,7 +185,8 @@ pub fn show_recommendations(
                     app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
                 }
                 if play_all && !pl.tracks.is_empty() {
-                    app.play_from_list(pl.tracks.clone(), 0);
+                    let play_ctx = PlayContext::recommended_playlist(pl.id, &rec.source);
+                    app.play_from_list_with_context(pl.tracks.clone(), 0, play_ctx);
                 }
 
                 if pl.tracks.is_empty() {
@@ -258,7 +260,8 @@ pub fn show_recommendations(
                     });
 
                 if let Some(idx) = play_idx {
-                    app.play_from_list(pl.tracks, idx);
+                    let play_ctx = PlayContext::recommended_playlist(pl.id, &rec.source);
+                    app.play_from_list_with_context(pl.tracks, idx, play_ctx);
                 }
                 if let Some((tid, liked)) = toggle_like {
                     app.toggle_like(tid, liked);
@@ -311,6 +314,7 @@ pub fn show_recommendations(
 
     let mut trigger_refresh = false;
     let mut trigger_play_history = false;
+    let mut trigger_clear_history = false;
 
     let sel_tab = match app.for_you_tab {
         ForYouTab::MoreOfWhatYouLike => 0,
@@ -326,8 +330,8 @@ pub fn show_recommendations(
                 tr(lang, "For you", "Для вас"),
                 tr(lang, "Recently played", "Недавно"),
             ];
-            let narrow = ui.available_width() < 460.0;
-            let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab| {
+            let narrow = ui.available_width() < 540.0;
+            let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab, confirm: &mut bool| {
                 if let Some(next) =
                     segmented_option(ui, "for_you_subtab", &subtab_labels, sel_tab, pal)
                 {
@@ -335,11 +339,12 @@ pub fn show_recommendations(
                         1 => ForYouTab::RecentlyPlayed,
                         _ => ForYouTab::MoreOfWhatYouLike,
                     };
+                    *confirm = false;
                 }
             };
 
             if narrow {
-                show_subtab(ui, &mut app.for_you_tab);
+                show_subtab(ui, &mut app.for_you_tab, &mut app.history_clear_confirm);
                 if has_direct_token {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -381,13 +386,54 @@ pub fn show_recommendations(
                                 {
                                     trigger_refresh = true;
                                 }
+                                if has_history {
+                                    if app.history_clear_confirm {
+                                        if ui_button(
+                                            ui,
+                                            tr(lang, "Confirm clear", "Подтвердить"),
+                                            false,
+                                            true,
+                                            32.0,
+                                            pal,
+                                        )
+                                        .clicked()
+                                            && !app.history_clearing
+                                        {
+                                            trigger_clear_history = true;
+                                        }
+                                        if ui_button(
+                                            ui,
+                                            tr(lang, "Cancel", "Отмена"),
+                                            false,
+                                            false,
+                                            32.0,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            app.history_clear_confirm = false;
+                                        }
+                                    } else {
+                                        let clr_lbl = if app.history_clearing {
+                                            tr(lang, "Clearing...", "Очистка...")
+                                        } else {
+                                            tr(lang, "Clear history", "Очистить")
+                                        };
+                                        if ui_button(ui, clr_lbl, false, false, 32.0, pal)
+                                            .clicked()
+                                            && !app.history_clearing
+                                        {
+                                            app.history_clear_confirm = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     });
                 }
             } else {
                 ui.horizontal(|ui| {
-                    show_subtab(ui, &mut app.for_you_tab);
+                    show_subtab(ui, &mut app.for_you_tab, &mut app.history_clear_confirm);
                     if has_direct_token {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -405,6 +451,47 @@ pub fn show_recommendations(
                                     }
                                 }
                                 ForYouTab::RecentlyPlayed => {
+                                    if has_history {
+                                        if app.history_clear_confirm {
+                                            if ui_button(
+                                                ui,
+                                                tr(lang, "Cancel", "Отмена"),
+                                                false,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                app.history_clear_confirm = false;
+                                            }
+                                            if ui_button(
+                                                ui,
+                                                tr(lang, "Confirm clear", "Подтвердить"),
+                                                false,
+                                                true,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .clicked()
+                                                && !app.history_clearing
+                                            {
+                                                trigger_clear_history = true;
+                                            }
+                                        } else {
+                                            let clr_lbl = if app.history_clearing {
+                                                tr(lang, "Clearing...", "Очистка...")
+                                            } else {
+                                                tr(lang, "Clear history", "Очистить")
+                                            };
+                                            if ui_button(ui, clr_lbl, false, false, 32.0, pal)
+                                                .clicked()
+                                                && !app.history_clearing
+                                            {
+                                                app.history_clear_confirm = true;
+                                            }
+                                        }
+                                    }
                                     let lbl = if app.rec_loading {
                                         tr(lang, "Loading...", "Загрузка...")
                                     } else {
@@ -437,12 +524,16 @@ pub fn show_recommendations(
         });
 
     if trigger_refresh {
+        app.history_clear_confirm = false;
         app.load_recommendations();
+    }
+    if trigger_clear_history {
+        app.clear_cloud_play_history();
     }
     if trigger_play_history {
         let list = app.cloud_play_history.clone();
         if !list.is_empty() {
-            app.play_from_list(list, 0);
+            app.play_from_list_with_context(list, 0, PlayContext::history());
         }
     }
 
@@ -667,7 +758,7 @@ pub fn show_recommendations(
             });
 
         if let Some(idx) = play_idx {
-            app.play_from_list(recent_tracks, idx);
+            app.play_from_list_with_context(recent_tracks, idx, PlayContext::history());
         }
         if let Some((tid, liked)) = toggle_like {
             app.toggle_like(tid, liked);
@@ -1152,7 +1243,7 @@ pub fn show_recommendations(
         app.open_recommended_playlist(pl_id, auto_play);
     }
     if let Some(track) = play_single_track {
-        app.play_from_list(vec![track], 0);
+        app.play_from_list_with_context(vec![track], 0, PlayContext::homepage());
     }
     if let Some(aid) = open_artist {
         app.open_artist(aid);
@@ -1551,7 +1642,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
 
     if let Some(idx) = play_idx {
         let list = app.search_results.clone();
-        app.play_from_list(list, idx);
+        app.play_from_list_with_context(list, idx, PlayContext::search());
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -1770,7 +1861,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             .iter()
             .map(|&i| app.feed_items[i].track.clone())
             .collect();
-        app.play_from_list(list, 0);
+        app.play_from_list_with_context(list, 0, PlayContext::following());
     }
 
     if visible_indices.is_empty() {
@@ -1938,7 +2029,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             .iter()
             .map(|&i| app.feed_items[i].track.clone())
             .collect();
-        app.play_from_list(list, display_idx);
+        app.play_from_list_with_context(list, display_idx, PlayContext::following());
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -2068,7 +2159,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     };
 
     if trigger_play_all && !filtered.is_empty() {
-        app.play_from_list(filtered.clone(), 0);
+        app.play_from_list_with_context(filtered.clone(), 0, PlayContext::likes());
     }
 
     if filtered.is_empty() {
@@ -2179,7 +2270,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
         });
 
     if let Some(idx) = play_idx {
-        app.play_from_list(filtered, idx);
+        app.play_from_list_with_context(filtered, idx, PlayContext::likes());
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -2403,7 +2494,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 app.rename_playlist_open = false;
             }
             if play_all && !pl.tracks.is_empty() {
-                app.play_from_list(pl.tracks.clone(), 0);
+                app.play_from_list_with_context(pl.tracks.clone(), 0, PlayContext::playlist(pl.id));
             }
 
             if pl.tracks.is_empty() {
@@ -2537,7 +2628,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 });
 
             if let Some(idx) = play_idx {
-                app.play_from_list(pl.tracks, idx);
+                app.play_from_list_with_context(pl.tracks, idx, PlayContext::playlist(pl.id));
             }
             if let Some((tid, liked)) = toggle_like {
                 app.toggle_like(tid, liked);

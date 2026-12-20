@@ -5,6 +5,7 @@ use egui::{
     pos2, vec2, Align, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
+use crate::api::history::PlayContext;
 use crate::config::Language;
 use crate::i18n::{
     count_followers_word, count_playlists_word, count_tracks, count_tracks_u64, tr,
@@ -456,7 +457,11 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
             app.profile_tracks.clone()
         };
         if !list.is_empty() {
-            app.play_from_list(list, 0);
+            app.play_from_list_with_context(
+                list,
+                0,
+                PlayContext::artist_profile(profile.id, app.profile_tab),
+            );
         }
     }
     if let Some((uid, follow)) = trigger_follow {
@@ -527,6 +532,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 ctx,
                 "profile_popular_scroll",
                 app.profile_top_tracks.clone(),
+                PlayContext::artist_profile(profile.id, ProfileTab::Popular),
                 false,
                 app.profile_loading,
                 false,
@@ -542,6 +548,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 ctx,
                 "profile_tracks_scroll",
                 app.profile_tracks.clone(),
+                PlayContext::artist_profile(profile.id, ProfileTab::Tracks),
                 false,
                 app.profile_tracks_loading,
                 has_more,
@@ -560,6 +567,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 ctx,
                 "profile_reposts_scroll",
                 app.profile_reposts.clone(),
+                PlayContext::artist_profile(profile.id, ProfileTab::Reposts),
                 true,
                 app.profile_reposts_loading,
                 has_more,
@@ -581,6 +589,7 @@ pub fn show_profile(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pa
                 ctx,
                 "profile_likes_scroll",
                 app.profile_likes.clone(),
+                PlayContext::artist_profile(profile.id, ProfileTab::Likes),
                 false,
                 app.profile_likes_loading,
                 has_more,
@@ -601,6 +610,7 @@ fn show_profile_track_list(
     ctx: &egui::Context,
     scroll_id: &str,
     tracks: Vec<Track>,
+    play_context: PlayContext,
     is_repost_list: bool,
     loading: bool,
     has_more: bool,
@@ -705,7 +715,7 @@ fn show_profile_track_list(
         });
 
     if let Some(idx) = play_idx {
-        app.play_from_list(tracks, idx);
+        app.play_from_list_with_context(tracks, idx, play_context);
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -950,7 +960,7 @@ fn show_artist_playlist_detail(
         });
 
     if play_all && !pl.tracks.is_empty() {
-        app.play_from_list(pl.tracks.clone(), 0);
+        app.play_from_list_with_context(pl.tracks.clone(), 0, PlayContext::playlist(pl.id));
     }
     if save_cloud && !pl.tracks.is_empty() {
         app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
@@ -965,6 +975,7 @@ fn show_artist_playlist_detail(
         ctx,
         "profile_pl_detail_scroll",
         pl.tracks,
+        PlayContext::playlist(pl.id),
         false,
         app.profile_playlist_tracks_loading,
         false,

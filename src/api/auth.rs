@@ -75,6 +75,14 @@ fn consume_literal<'a>(s: &'a str, lit: &str) -> Option<&'a str> {
     skip_ws(s).strip_prefix(lit)
 }
 
+/// Extracted public web bootstrap metadata from `https://soundcloud.com`.
+#[derive(Debug, Clone)]
+pub(crate) struct ClientBootstrap {
+    pub client_id: String,
+    pub app_version: Option<String>,
+    pub anonymous_id: Option<String>,
+}
+
 /// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
 pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
     let mut rest = html;
@@ -93,6 +101,52 @@ pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
             if let Some(end) = s.find('"') {
                 if end > 0 {
                     return Some(s[..end].to_string());
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Pulls SoundCloud's `window.__sc_version` numeric build identifier from homepage HTML.
+pub fn extract_app_version_from_html(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(idx) = rest.find("__sc_version") {
+        let after = &rest[idx + "__sc_version".len()..];
+        if let Some(after_eq) = consume_literal(after, "=") {
+            let trimmed = skip_ws(after_eq);
+            if let Some(inner) = trimmed.strip_prefix('"').or_else(|| trimmed.strip_prefix('\'')) {
+                let q = trimmed.as_bytes()[0] as char;
+                if let Some(end) = inner.find(q) {
+                    let cand = inner[..end].trim().trim_end_matches('!');
+                    if !cand.is_empty() && cand.bytes().all(|b| b.is_ascii_digit()) {
+                        return Some(cand.to_string());
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Pulls SoundCloud's `anonymousId` string (`NNNNNN-NNNNNN-NNNNNN-NNNNNN`) from hydration HTML.
+pub fn extract_anonymous_id_from_hydration(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(idx) = rest.find("\"hydratable\"") {
+        let after = &rest[idx + "\"hydratable\"".len()..];
+        if let Some(s) = consume_literal(after, ":")
+            .and_then(|s| consume_literal(s, "\"anonymousId\""))
+            .and_then(|s| consume_literal(s, ","))
+            .and_then(|s| consume_literal(s, "\"data\""))
+            .and_then(|s| consume_literal(s, ":"))
+            .and_then(|s| consume_literal(s, "\""))
+        {
+            if let Some(end) = s.find('"') {
+                let cand = s[..end].trim();
+                if !cand.is_empty() && cand != "undefined" {
+                    return Some(cand.to_string());
                 }
             }
         }
@@ -148,7 +202,7 @@ pub fn extract_client_id_from_js(js: &str) -> Option<String> {
     None
 }
 
-pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
+pub(crate) async fn scrape_client_bootstrap(client: &Client) -> Result<ClientBootstrap, String> {
     let html = client
         .get(SC_BASE_URL)
         .send()
@@ -158,8 +212,15 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
 
+    let app_version = extract_app_version_from_html(&html);
+    let anonymous_id = extract_anonymous_id_from_hydration(&html);
+
     if let Some(cid) = extract_client_id_from_hydration(&html) {
-        return Ok(cid);
+        return Ok(ClientBootstrap {
+            client_id: cid,
+            app_version,
+            anonymous_id,
+        });
     }
 
     // Fallback to scanning the last few JS asset bundles (where SoundCloud keeps config).
@@ -172,7 +233,11 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
             continue;
         };
         if let Some(cid) = extract_client_id_from_js(&js) {
-            return Ok(cid);
+            return Ok(ClientBootstrap {
+                client_id: cid,
+                app_version,
+                anonymous_id,
+            });
         }
     }
 
@@ -226,6 +291,13 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
         }
     }
 
+    let analytics_id = val
+        .get("analytics_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Ok(User {
         id,
         urn: val
@@ -233,6 +305,7 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .or_else(|| Some(format!("soundcloud:users:{id}"))),
+        analytics_id,
         username,
         avatar_url: val
             .get("avatar_url")
@@ -293,6 +366,7 @@ impl SoundCloudClient {
         let user = map_me_value(&val)?;
         self.set_oauth_token(Some(clean)).await;
         self.set_user_id(Some(user.id)).await;
+        self.set_analytics_id(user.analytics_id.clone()).await;
         Ok(user)
     }
 }
@@ -303,10 +377,18 @@ mod tests {
 
     #[test]
     fn extracts_client_id_from_sc_hydration() {
-        let html = r#"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6","isConsumer":true}}];</script>"#;
+        let html = r#"<script>window.__sc_version="1797597402";window.__sc_hydration = [{"hydratable":"anonymousId","data":"224827-239464-263414-567216"},{"hydratable":"apiClient","data":{"id":"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6","isConsumer":true}}];</script>"#;
         assert_eq!(
             extract_client_id_from_hydration(html).as_deref(),
             Some("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6")
+        );
+        assert_eq!(
+            extract_app_version_from_html(html).as_deref(),
+            Some("1797597402")
+        );
+        assert_eq!(
+            extract_anonymous_id_from_hydration(html).as_deref(),
+            Some("224827-239464-263414-567216")
         );
     }
 
@@ -324,6 +406,7 @@ mod tests {
         let raw = r#"{
             "id": 77,
             "username": "go_listener",
+            "analytics_id": "01G65BHWWBQJ6P9QQ726X2WBSX",
             "subscriptions": null,
             "consumer_subscriptions": null,
             "consumer_subscription": {
@@ -333,6 +416,10 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(raw).expect("Value");
         let oauth_user = map_me_value(&val).expect("map_me_value");
         assert!(oauth_user.is_go_plus);
+        assert_eq!(
+            oauth_user.analytics_id.as_deref(),
+            Some("01G65BHWWBQJ6P9QQ726X2WBSX")
+        );
         assert_eq!(
             oauth_user.subscription_plan.as_deref(),
             Some("SoundCloud Go+")

@@ -23,6 +23,7 @@ use raw_window_handle::HasWindowHandle as _;
 use winit::window::{ResizeDirection, Window};
 
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
+use crate::api::history::{PlayContext, PlayTrigger, TrackPlaybackMeta};
 use crate::api::recommendations::MAX_CLOUD_HISTORY;
 use crate::api::updates::{check_github_updates, UpdateStatus};
 use crate::api::SoundCloudClient;
@@ -58,6 +59,7 @@ struct PendingTrackLoad {
     track: Track,
     queue_index: usize,
     new_queue: Option<Vec<Track>>,
+    new_context: Option<PlayContext>,
 }
 
 pub struct RustCloudApp {
@@ -128,6 +130,7 @@ pub struct RustCloudApp {
 
     // Library
     pub likes: Vec<Track>,
+    pub liked_track_ids: HashSet<u64>,
     pub likes_filter: String,
     pub likes_next_href: Option<String>,
     pub likes_loading: bool,
@@ -145,6 +148,8 @@ pub struct RustCloudApp {
     pub for_you_tab: ForYouTab,
     pub rec_shelves: Vec<HomeShelf>,
     pub cloud_play_history: Vec<Track>,
+    pub history_clear_confirm: bool,
+    pub history_clearing: bool,
     pub rec_loading: bool,
     pub rec_loaded_once: bool,
     pub rec_error: Option<String>,
@@ -178,6 +183,7 @@ pub struct RustCloudApp {
     // Queue & Playback
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
+    queue_context: PlayContext,
     playing_track: Option<Track>,
     pending_load: Option<PendingTrackLoad>,
     pub shuffle: bool,
@@ -390,6 +396,7 @@ impl RustCloudApp {
             profile_likes_loaded: false,
             profile_gen: 0,
             likes: Vec::new(),
+            liked_track_ids: HashSet::new(),
             likes_filter: String::new(),
             likes_next_href: None,
             likes_loading: false,
@@ -403,6 +410,8 @@ impl RustCloudApp {
             for_you_tab: ForYouTab::MoreOfWhatYouLike,
             rec_shelves: Vec::new(),
             cloud_play_history: Vec::new(),
+            history_clear_confirm: false,
+            history_clearing: false,
             rec_loading: false,
             rec_loaded_once: false,
             rec_error: None,
@@ -430,6 +439,7 @@ impl RustCloudApp {
             update_status: UpdateStatus::Idle,
             queue: Vec::new(),
             queue_index: None,
+            queue_context: PlayContext::default(),
             playing_track: None,
             pending_load: None,
             shuffle: false,
@@ -633,6 +643,7 @@ impl RustCloudApp {
         self.headless.sync_from_ui(
             &self.queue,
             self.queue_index,
+            &self.queue_context,
             self.shuffle,
             self.repeat,
             self.cfg.prefer_hq,
@@ -734,7 +745,11 @@ impl RustCloudApp {
 
         self.user = None;
         self.likes.clear();
+        self.liked_track_ids.clear();
+        self.liked_track_ids.shrink_to_fit();
         self.likes_next_href = None;
+        self.history_clear_confirm = false;
+        self.history_clearing = false;
         self.clear_feed_state();
         self.clear_recommendations_state();
         self.playlists.clear();
@@ -744,6 +759,7 @@ impl RustCloudApp {
         self.rt.spawn(async move {
             client.set_oauth_token(None).await;
             client.set_user_id(None).await;
+            client.set_analytics_id(None).await;
         });
         self.push_info(tr(self.lang(), "Signed out", "Вы вышли из аккаунта"));
     }
@@ -1108,6 +1124,8 @@ impl RustCloudApp {
         self.rec_shelves.shrink_to_fit();
         self.cloud_play_history.clear();
         self.cloud_play_history.shrink_to_fit();
+        self.history_clear_confirm = false;
+        self.history_clearing = false;
         self.rec_loading = false;
         self.rec_loaded_once = false;
         self.rec_error = None;
@@ -1130,11 +1148,39 @@ impl RustCloudApp {
     }
 
     fn record_cloud_history_optimistic(&mut self, track: Track) {
-        if self.has_direct_token() && self.rec_loaded_once && track.id > 0 {
+        if self.has_direct_token() && track.id > 0 {
             self.cloud_play_history.retain(|t| t.id != track.id);
             self.cloud_play_history.insert(0, track);
             self.cloud_play_history.truncate(MAX_CLOUD_HISTORY);
         }
+    }
+
+    pub fn clear_cloud_play_history(&mut self) {
+        if self.history_clearing || !self.has_direct_token() {
+            return;
+        }
+        self.history_clear_confirm = false;
+        self.history_clearing = true;
+        self.push_info(tr(
+            self.lang(),
+            "Clearing SoundCloud history...",
+            "Очистка истории SoundCloud...",
+        ));
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            match client.clear_play_history().await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::PlayHistoryCleared);
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::PlayHistoryClearFailed(err));
+                }
+            }
+            wake();
+        });
     }
 
     /// Loads native SoundCloud Home shelves (`/me/play-history/contexts` + `/mixed-selections`)
@@ -1180,7 +1226,8 @@ impl RustCloudApp {
             && rec.playlist.tracks.len() >= rec.playlist.track_count;
         if fully_loaded {
             if auto_play {
-                self.play_from_list(rec.playlist.tracks, 0);
+                let ctx = PlayContext::recommended_playlist(playlist_id, &rec.source);
+                self.play_from_list_with_context(rec.playlist.tracks, 0, ctx);
             }
             return;
         }
@@ -1249,10 +1296,28 @@ impl RustCloudApp {
         });
     }
 
+    pub fn load_liked_track_ids(&mut self) {
+        if self.user.is_none() {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            if let Ok(ids) = client.fetch_liked_track_ids().await {
+                let _ = tx.send(AppEvent::LikedTrackIdsLoaded(ids));
+                wake();
+            }
+        });
+    }
+
     pub fn load_likes(&mut self, append: bool) {
         let Some(uid) = self.user.as_ref().map(|u| u.id) else {
             return;
         };
+        if !append {
+            self.load_liked_track_ids();
+        }
         let next = if append {
             self.likes_next_href.clone()
         } else {
@@ -1595,6 +1660,11 @@ impl RustCloudApp {
     }
 
     fn apply_liked_flag(&mut self, track_id: u64, liked: bool) {
+        if liked {
+            self.liked_track_ids.insert(track_id);
+        } else {
+            self.liked_track_ids.remove(&track_id);
+        }
         for t in &mut self.search_results {
             if t.id == track_id {
                 t.liked = liked;
@@ -1712,13 +1782,18 @@ impl RustCloudApp {
         }
     }
 
-    pub fn play_from_list(&mut self, tracks: Vec<Track>, index: usize) {
+    pub fn play_from_list_with_context(
+        &mut self,
+        tracks: Vec<Track>,
+        index: usize,
+        context: PlayContext,
+    ) {
         if tracks.is_empty() {
             return;
         }
         let idx = index.min(tracks.len() - 1);
         let track = tracks[idx].clone();
-        self.start_track_load(track, idx, Some(tracks));
+        self.start_track_load(track, idx, Some(tracks), Some(context), PlayTrigger::Manual);
     }
 
     pub fn enqueue_track(&mut self, track: Track) {
@@ -1780,10 +1855,14 @@ impl RustCloudApp {
     }
 
     pub fn play_queue_index(&mut self, idx: usize) {
+        self.play_queue_index_with_trigger(idx, PlayTrigger::Manual);
+    }
+
+    fn play_queue_index_with_trigger(&mut self, idx: usize, trigger: PlayTrigger) {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
-        self.start_track_load(track, idx, None);
+        self.start_track_load(track, idx, None, None, trigger);
     }
 
     /// Starts loading `track` in `AudioEngine` without switching the visible "Now Playing"
@@ -1793,7 +1872,14 @@ impl RustCloudApp {
         track: Track,
         queue_index: usize,
         new_queue: Option<Vec<Track>>,
+        new_context: Option<PlayContext>,
+        trigger: PlayTrigger,
     ) {
+        let effective_context = new_context
+            .as_ref()
+            .unwrap_or(&self.queue_context)
+            .for_position(queue_index, trigger);
+        let track_meta = TrackPlaybackMeta::from_track(&track);
         let gen = self.audio.play_track(
             self.client.clone(),
             PlayTrackRequest {
@@ -1801,6 +1887,8 @@ impl RustCloudApp {
                 duration_hint_ms: track.duration_ms,
                 prefer_hq: self.cfg.prefer_hq,
                 cache_limit_mb: self.cfg.audio_cache_limit_mb,
+                track_meta,
+                play_context: effective_context,
             },
         );
         self.active_load_gen = gen;
@@ -1810,6 +1898,7 @@ impl RustCloudApp {
             track,
             queue_index,
             new_queue,
+            new_context,
         });
     }
 
@@ -1817,8 +1906,13 @@ impl RustCloudApp {
         if let Some(new_q) = pending.new_queue {
             self.queue = new_q;
         }
+        if let Some(new_ctx) = pending.new_context {
+            self.queue_context = new_ctx;
+        }
         self.queue_index = Some(pending.queue_index);
-        if self.likes.iter().any(|t| t.id == pending.track.id) {
+        if self.liked_track_ids.contains(&pending.track.id)
+            || self.likes.iter().any(|t| t.id == pending.track.id)
+        {
             pending.track.liked = true;
         }
         let track = pending.track;
@@ -1918,23 +2012,28 @@ impl RustCloudApp {
     }
 
     pub fn play_next(&mut self, auto_advance: bool) {
-        let (target_len, current_idx, pending_list) = match self.pending_load.as_ref() {
+        let (target_len, current_idx, pending_list, pending_ctx) = match self.pending_load.as_ref() {
             Some(p) if !auto_advance => {
                 let len = p
                     .new_queue
                     .as_ref()
                     .map(Vec::len)
                     .unwrap_or(self.queue.len());
-                (len, Some(p.queue_index), p.new_queue.clone())
+                (
+                    len,
+                    Some(p.queue_index),
+                    p.new_queue.clone(),
+                    p.new_context.clone(),
+                )
             }
-            _ => (self.queue.len(), self.queue_index, None),
+            _ => (self.queue.len(), self.queue_index, None, None),
         };
         if target_len == 0 {
             return;
         }
         if auto_advance && self.repeat == RepeatMode::One {
             if let Some(idx) = current_idx {
-                self.play_queue_index(idx);
+                self.play_queue_index_with_trigger(idx, PlayTrigger::Repeat);
             }
             return;
         }
@@ -1947,13 +2046,18 @@ impl RustCloudApp {
                 _ => None,
             }
         };
+        let trigger = if auto_advance {
+            PlayTrigger::Auto
+        } else {
+            PlayTrigger::Manual
+        };
         if let Some(idx) = next {
             if let Some(list) = pending_list {
                 if let Some(track) = list.get(idx).cloned() {
-                    self.start_track_load(track, idx, Some(list));
+                    self.start_track_load(track, idx, Some(list), pending_ctx, trigger);
                 }
             } else {
-                self.play_queue_index(idx);
+                self.play_queue_index_with_trigger(idx, trigger);
             }
         } else if auto_advance {
             self.is_buffering = false;
@@ -1972,16 +2076,21 @@ impl RustCloudApp {
             self.seek_to(0.0);
             return;
         }
-        let (target_len, current_idx, pending_list) = match self.pending_load.as_ref() {
+        let (target_len, current_idx, pending_list, pending_ctx) = match self.pending_load.as_ref() {
             Some(p) => {
                 let len = p
                     .new_queue
                     .as_ref()
                     .map(Vec::len)
                     .unwrap_or(self.queue.len());
-                (len, Some(p.queue_index), p.new_queue.clone())
+                (
+                    len,
+                    Some(p.queue_index),
+                    p.new_queue.clone(),
+                    p.new_context.clone(),
+                )
             }
-            None => (self.queue.len(), self.queue_index, None),
+            None => (self.queue.len(), self.queue_index, None, None),
         };
         if target_len == 0 {
             return;
@@ -1992,10 +2101,10 @@ impl RustCloudApp {
         };
         if let Some(list) = pending_list {
             if let Some(track) = list.get(prev).cloned() {
-                self.start_track_load(track, prev, Some(list));
+                self.start_track_load(track, prev, Some(list), pending_ctx, PlayTrigger::Manual);
             }
         } else {
-            self.play_queue_index(prev);
+            self.play_queue_index_with_trigger(prev, PlayTrigger::Manual);
         }
     }
 
@@ -2106,6 +2215,7 @@ impl RustCloudApp {
                                 track,
                                 queue_index: idx,
                                 new_queue: None,
+                                new_context: None,
                             });
                         }
                     }
@@ -2165,16 +2275,19 @@ impl RustCloudApp {
                         }
                     }
                     let uid = user.id;
+                    let analytics_id = user.analytics_id.clone();
                     let name = user.username.clone();
                     let user_changed = self.user.as_ref().map(|u| u.id) != Some(uid);
                     self.user = Some(user);
                     if user_changed {
+                        self.liked_track_ids.clear();
                         self.clear_feed_state();
                         self.clear_recommendations_state();
                     }
                     let client = self.client.clone();
                     self.rt.spawn(async move {
                         client.set_user_id(Some(uid)).await;
+                        client.set_analytics_id(analytics_id).await;
                     });
                     let sign_msg = match self.lang() {
                         Language::En => format!("Signed in as {name}"),
@@ -2218,12 +2331,13 @@ impl RustCloudApp {
                     }
                 }
                 AppEvent::SearchResults {
-                    tracks,
+                    mut tracks,
                     has_more,
                     append,
                 } => {
                     self.search_loading = false;
                     self.search_has_more = has_more;
+                    self.stamp_known_likes(&mut tracks);
                     if append {
                         self.search_results.extend(tracks);
                     } else {
@@ -2475,12 +2589,9 @@ impl RustCloudApp {
                     self.feed_loading = false;
                     self.feed_loaded_once = true;
                     self.feed_error = None;
-                    if !self.likes.is_empty() {
-                        let liked_ids: HashSet<u64> = self.likes.iter().map(|t| t.id).collect();
-                        for item in &mut page.items {
-                            if liked_ids.contains(&item.track.id) {
-                                item.track.liked = true;
-                            }
+                    for item in &mut page.items {
+                        if self.is_track_liked_known(item.track.id) {
+                            item.track.liked = true;
                         }
                     }
                     if !append {
@@ -2509,50 +2620,41 @@ impl RustCloudApp {
                 } => {
                     self.likes_loading = false;
                     self.likes_next_href = next_href;
+                    for t in &tracks {
+                        self.liked_track_ids.insert(t.id);
+                    }
                     if append {
                         self.likes.extend(tracks);
                     } else {
                         self.likes = tracks;
                     }
-                    if !self.likes.is_empty() {
-                        let liked_ids: HashSet<u64> = self.likes.iter().map(|t| t.id).collect();
-                        for item in &mut self.feed_items {
-                            if liked_ids.contains(&item.track.id) {
-                                item.track.liked = true;
-                            }
-                        }
-                        for t in self
-                            .profile_top_tracks
-                            .iter_mut()
-                            .chain(self.profile_tracks.iter_mut())
-                            .chain(self.profile_reposts.iter_mut())
-                            .chain(self.profile_likes.iter_mut())
-                            .chain(self.cloud_play_history.iter_mut())
-                        {
-                            if liked_ids.contains(&t.id) {
-                                t.liked = true;
-                            }
-                        }
-                        for shelf in &mut self.rec_shelves {
-                            for item in &mut shelf.items {
-                                match item {
-                                    HomeItem::Track(t) => {
-                                        if liked_ids.contains(&t.id) {
-                                            t.liked = true;
-                                        }
-                                    }
-                                    HomeItem::Playlist(rp) => {
-                                        for t in &mut rp.playlist.tracks {
-                                            if liked_ids.contains(&t.id) {
-                                                t.liked = true;
-                                            }
-                                        }
-                                    }
-                                    HomeItem::Artist(_) => {}
-                                }
-                            }
-                        }
+                    self.restamp_all_loaded_likes();
+                }
+                AppEvent::LikedTrackIdsLoaded(ids) => {
+                    self.liked_track_ids = ids;
+                    for t in &self.likes {
+                        self.liked_track_ids.insert(t.id);
                     }
+                    self.restamp_all_loaded_likes();
+                }
+                AppEvent::PlayHistoryCleared => {
+                    self.history_clearing = false;
+                    self.history_clear_confirm = false;
+                    self.cloud_play_history.clear();
+                    self.rec_shelves.retain(|s| s.id != "play-history:contexts");
+                    self.push_info(tr(
+                        self.lang(),
+                        "SoundCloud listening history cleared",
+                        "История прослушиваний SoundCloud очищена",
+                    ));
+                }
+                AppEvent::PlayHistoryClearFailed(err) => {
+                    self.history_clearing = false;
+                    let msg = match self.lang() {
+                        Language::En => format!("Failed to clear history: {err}"),
+                        Language::Ru => format!("Не удалось очистить историю: {err}"),
+                    };
+                    self.push_error(msg);
                 }
                 AppEvent::LikesFailed(err) => {
                     self.likes_loading = false;
@@ -2854,7 +2956,11 @@ impl RustCloudApp {
                         }
                     }
                     if auto_play && !tracks.is_empty() {
-                        self.play_from_list(tracks, 0);
+                        let ctx = self
+                            .find_recommended_playlist(playlist_id)
+                            .map(|rp| PlayContext::recommended_playlist(playlist_id, &rp.source))
+                            .unwrap_or_else(|| PlayContext::playlist(playlist_id));
+                        self.play_from_list_with_context(tracks, 0, ctx);
                     }
                 }
                 AppEvent::RecommendedPlaylistTracksFailed { gen, error } => {
@@ -2954,14 +3060,83 @@ impl RustCloudApp {
         }
     }
 
+    fn is_track_liked_known(&self, track_id: u64) -> bool {
+        self.liked_track_ids.contains(&track_id) || self.likes.iter().any(|t| t.id == track_id)
+    }
+
     fn stamp_known_likes(&self, tracks: &mut [Track]) {
-        if self.likes.is_empty() || tracks.is_empty() {
+        if (self.liked_track_ids.is_empty() && self.likes.is_empty()) || tracks.is_empty() {
             return;
         }
-        let liked_ids: HashSet<u64> = self.likes.iter().map(|t| t.id).collect();
         for t in tracks {
-            if liked_ids.contains(&t.id) {
+            if self.is_track_liked_known(t.id) {
                 t.liked = true;
+            }
+        }
+    }
+
+    fn restamp_all_loaded_likes(&mut self) {
+        if self.liked_track_ids.is_empty() && self.likes.is_empty() {
+            return;
+        }
+        let ids: HashSet<u64> = self
+            .liked_track_ids
+            .iter()
+            .copied()
+            .chain(self.likes.iter().map(|t| t.id))
+            .collect();
+        for t in self
+            .search_results
+            .iter_mut()
+            .chain(self.queue.iter_mut())
+            .chain(self.profile_top_tracks.iter_mut())
+            .chain(self.profile_tracks.iter_mut())
+            .chain(self.profile_reposts.iter_mut())
+            .chain(self.profile_likes.iter_mut())
+            .chain(self.cloud_play_history.iter_mut())
+        {
+            if ids.contains(&t.id) {
+                t.liked = true;
+            }
+        }
+        for item in &mut self.feed_items {
+            if ids.contains(&item.track.id) {
+                item.track.liked = true;
+            }
+        }
+        if let Some(ref mut t) = self.playing_track {
+            if ids.contains(&t.id) {
+                t.liked = true;
+            }
+        }
+        for pl in self
+            .playlists
+            .iter_mut()
+            .chain(self.profile_playlists.iter_mut())
+        {
+            for t in &mut pl.tracks {
+                if ids.contains(&t.id) {
+                    t.liked = true;
+                }
+            }
+        }
+        for shelf in &mut self.rec_shelves {
+            for item in &mut shelf.items {
+                match item {
+                    HomeItem::Track(t) => {
+                        if ids.contains(&t.id) {
+                            t.liked = true;
+                        }
+                    }
+                    HomeItem::Playlist(rp) => {
+                        for t in &mut rp.playlist.tracks {
+                            if ids.contains(&t.id) {
+                                t.liked = true;
+                            }
+                        }
+                    }
+                    HomeItem::Artist(_) => {}
+                }
             }
         }
     }
@@ -2997,6 +3172,8 @@ impl RustCloudApp {
                 self.navigate_profile_back();
             } else if self.nav_tab == NavTab::ForYou && self.rec_selected_playlist_id.is_some() {
                 self.close_recommended_playlist();
+            } else if self.nav_tab == NavTab::ForYou && self.history_clear_confirm {
+                self.history_clear_confirm = false;
             } else if self.nav_tab == NavTab::Playlists && self.selected_playlist_id.is_some() {
                 if self.rename_playlist_open {
                     self.rename_playlist_open = false;

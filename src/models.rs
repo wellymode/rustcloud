@@ -5,6 +5,8 @@ pub struct User {
     pub id: u64,
     #[serde(default)]
     pub urn: Option<String>,
+    #[serde(default)]
+    pub analytics_id: Option<String>,
     pub username: String,
     pub avatar_url: Option<String>,
     pub permalink_url: Option<String>,
@@ -428,6 +430,9 @@ pub enum AppEvent {
         append: bool,
     },
     LikesFailed(String),
+    LikedTrackIdsLoaded(std::collections::HashSet<u64>),
+    PlayHistoryCleared,
+    PlayHistoryClearFailed(String),
     PlaylistsLoaded(Vec<Playlist>),
     PlaylistsFailed(String),
     PlaylistTracksLoaded {

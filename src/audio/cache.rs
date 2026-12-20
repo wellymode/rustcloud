@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::api::history::TrackPlaybackMeta;
 use crate::api::stream::StreamSink;
 use crate::models::StreamQuality;
 
@@ -107,6 +108,7 @@ pub struct LiveDownload {
     resolved_duration_ms: AtomicU64,
     complete_from_zero: AtomicBool,
     is_preview: AtomicBool,
+    telemetry: Mutex<Option<TrackPlaybackMeta>>,
     lock: Mutex<()>,
     cv: Condvar,
 }
@@ -150,6 +152,17 @@ impl LiveDownload {
         };
         let ms = (secs * 1000.0).round() as u64;
         self.resolved_duration_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_telemetry(&self, meta: TrackPlaybackMeta) {
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+    }
+
+    pub fn telemetry(&self) -> Option<TrackPlaybackMeta> {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_stream_origin(&self, start_secs: f64, complete_from_zero: bool) {
@@ -258,6 +271,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         resolved_duration_ms: AtomicU64::new(0),
         complete_from_zero: AtomicBool::new(true),
         is_preview: AtomicBool::new(false),
+        telemetry: Mutex::new(None),
         lock: Mutex::new(()),
         cv: Condvar::new(),
     });
@@ -456,6 +470,10 @@ impl StreamSink for DiskStreamSink {
 
     fn on_preview_mode(&self, duration_secs: f64) {
         self.live.set_preview_mode(duration_secs);
+    }
+
+    fn on_track_telemetry(&self, meta: TrackPlaybackMeta) {
+        self.live.set_telemetry(meta);
     }
 
     fn on_reset(&self) {
