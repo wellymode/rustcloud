@@ -465,7 +465,14 @@ impl SoundCloudClient {
             .map_err(|e| (None, format!("Network error: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err((Some(status), format!("HTTP {status}")));
+            let text = resp.text().await.unwrap_or_default();
+            let detail = if text.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let snippet: String = text.trim().chars().take(160).collect();
+                format!("HTTP {status}: {snippet}")
+            };
+            return Err((Some(status), detail));
         }
         Ok(())
     }

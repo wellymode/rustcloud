@@ -101,6 +101,9 @@ pub(crate) struct RawPlaylistDto {
     pub id: u64,
     pub urn: Option<String>,
     pub title: Option<String>,
+    pub user_id: Option<u64>,
+    pub is_album: Option<bool>,
+    pub set_type: Option<String>,
     pub permalink_url: Option<String>,
     pub artwork_url: Option<String>,
     pub track_count: Option<usize>,
@@ -120,12 +123,25 @@ impl RawPlaylistDto {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0)
     }
+
+    pub(crate) fn is_album_effective(&self) -> bool {
+        if self.is_album == Some(true) {
+            return true;
+        }
+        self.set_type.as_deref().map(str::trim).is_some_and(|st| {
+            st.eq_ignore_ascii_case("album")
+                || st.eq_ignore_ascii_case("ep")
+                || st.eq_ignore_ascii_case("single")
+                || st.eq_ignore_ascii_case("compilation")
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PlaylistsResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     pub collection: Vec<RawPlaylistDto>,
+    pub next_href: Option<String>,
 }
 
 /// Rewrites SoundCloud artwork URLs to `-t200x200.jpg` so thumbnails stay tiny (~10 KB).
@@ -242,13 +258,19 @@ pub(crate) fn map_playlists_from_dtos(items: Vec<(RawPlaylistDto, bool)>) -> Vec
         if id == 0 || !seen.insert(id) {
             continue;
         }
-        let creator_id = raw.user.as_ref().and_then(|u| u.id).or_else(|| {
-            raw.user
-                .as_ref()
-                .and_then(|u| u.urn.as_deref())
-                .and_then(|urn| urn.rsplit(':').next())
-                .and_then(|s| s.parse::<u64>().ok())
-        });
+        let creator_id = raw
+            .user
+            .as_ref()
+            .and_then(|u| u.id)
+            .or_else(|| {
+                raw.user
+                    .as_ref()
+                    .and_then(|u| u.urn.as_deref())
+                    .and_then(|urn| urn.rsplit(':').next())
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .or(raw.user_id.filter(|&id| id > 0));
+        let is_album = is_album || raw.is_album_effective();
         let creator = raw
             .user
             .as_ref()
@@ -467,10 +489,13 @@ impl SoundCloudClient {
     }
 
     pub async fn fetch_playlists(&self, user_id: u64) -> Result<Vec<Playlist>, String> {
+        const MAX_PLAYLIST_PAGES: usize = 4;
+        const MAX_PLAYLISTS: usize = 200;
+
         let url = format!(
             "{SC_API_V2}/users/{user_id}/playlists/liked_and_owned?limit=50&linked_partitioning=1"
         );
-        let resp = match self
+        let first = match self
             .api_request_json::<PlaylistsResponse>(Method::GET, &url)
             .await
         {
@@ -483,9 +508,35 @@ impl SoundCloudClient {
             }
         };
 
-        Ok(map_playlists_from_dtos(
-            resp.collection.into_iter().map(|p| (p, false)).collect(),
-        ))
+        let mut raw_items: Vec<(RawPlaylistDto, bool)> =
+            first.collection.into_iter().map(|p| (p, false)).collect();
+        let mut next_href = first.next_href.filter(|h| !h.trim().is_empty());
+        let mut pages = 1usize;
+
+        while let Some(next_url) = next_href {
+            if pages >= MAX_PLAYLIST_PAGES || raw_items.len() >= MAX_PLAYLISTS {
+                break;
+            }
+            let Ok(page) = self
+                .api_request_json::<PlaylistsResponse>(Method::GET, &next_url)
+                .await
+            else {
+                break;
+            };
+            if page.collection.is_empty() {
+                break;
+            }
+            for p in page.collection {
+                if raw_items.len() >= MAX_PLAYLISTS {
+                    break;
+                }
+                raw_items.push((p, false));
+            }
+            next_href = page.next_href.filter(|h| !h.trim().is_empty());
+            pages += 1;
+        }
+
+        Ok(map_playlists_from_dtos(raw_items))
     }
 
     /// Loads a playlist and batch-hydrates SoundCloud stub tracks (`/tracks?ids=...`)
@@ -729,8 +780,10 @@ mod tests {
             r#"{
                 "urn": "soundcloud:playlists:778899",
                 "title": "Late Night Cloud",
+                "is_album": true,
+                "user_id": 42,
                 "permalink_url": "https://soundcloud.com/dj/sets/late-night-cloud",
-                "user": {"urn": "soundcloud:users:42", "username": "DJ"}
+                "user": {"username": "DJ"}
             }"#,
         )
         .expect("urn playlist");
@@ -738,6 +791,7 @@ mod tests {
         assert_eq!(pls.len(), 1);
         assert_eq!(pls[0].id, 778899);
         assert_eq!(pls[0].creator_id, Some(42));
+        assert!(pls[0].is_album);
         assert_eq!(
             pls[0].share_url().as_deref(),
             Some("https://soundcloud.com/dj/sets/late-night-cloud")

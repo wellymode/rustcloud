@@ -36,6 +36,7 @@ pub trait StreamSink: Send + Sync {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TranscodingFormat {
     pub protocol: Option<String>,
+    pub mime_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -263,11 +264,22 @@ fn transcoding_priority_for_format(
     prefer_hq: bool,
     format_pref: DownloadFormatPreference,
 ) -> (u8, u8) {
-    if format_pref == DownloadFormatPreference::Auto {
-        return transcoding_priority(t, prefer_hq, false);
+    if matches!(
+        format_pref,
+        DownloadFormatPreference::Auto | DownloadFormatPreference::Wav
+    ) {
+        // WAV transcoding always benefits from the highest available source quality.
+        let hq = prefer_hq || format_pref == DownloadFormatPreference::Wav;
+        return transcoding_priority(t, hq, false);
     }
 
     let preset = t.preset.as_deref().unwrap_or("");
+    let mime = t
+        .format
+        .as_ref()
+        .and_then(|f| f.mime_type.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let is_hq_flag = t.quality.as_deref() == Some("hq");
     let proto = t
         .format
@@ -277,19 +289,32 @@ fn transcoding_priority_for_format(
     let is_progressive = is_progressive_protocol(proto);
     let is_aes = proto == "encrypted-hls" || t.url.contains("/encrypted-hls");
 
+    let is_mp3 = preset.starts_with("mp3_")
+        || mime.contains("audio/mpeg")
+        || mime.contains("audio/mp3");
+    let is_aac = preset.starts_with("aac_")
+        || mime.contains("audio/mp4")
+        || mime.contains("mp4a")
+        || mime.contains("audio/aac");
+    let is_opus = preset.starts_with("opus_")
+        || mime.contains("opus")
+        || mime.contains("audio/ogg");
+
     let quality_rank = match format_pref {
-        DownloadFormatPreference::Auto => unreachable!(),
+        DownloadFormatPreference::Auto | DownloadFormatPreference::Wav => unreachable!(),
         DownloadFormatPreference::Mp3 => {
-            if preset.starts_with("mp3_") {
+            if is_mp3 {
                 0
             } else if preset == "aac_256k" || is_hq_flag {
                 1
             } else if preset == "aac_160k" {
                 2
-            } else if preset.starts_with("opus_") {
+            } else if is_aac {
                 3
-            } else {
+            } else if is_opus {
                 4
+            } else {
+                5
             }
         }
         DownloadFormatPreference::M4a => {
@@ -297,24 +322,24 @@ fn transcoding_priority_for_format(
                 0
             } else if preset == "aac_160k" {
                 1
-            } else if preset.starts_with("aac_") {
+            } else if is_aac {
                 2
-            } else if preset.starts_with("mp3_") {
+            } else if is_mp3 {
                 3
-            } else if preset.starts_with("opus_") {
+            } else if is_opus {
                 4
             } else {
                 5
             }
         }
         DownloadFormatPreference::Opus => {
-            if preset.starts_with("opus_") {
+            if is_opus {
                 0
             } else if preset == "aac_256k" || is_hq_flag {
                 1
             } else if preset == "aac_160k" {
                 2
-            } else if preset.starts_with("mp3_") {
+            } else if is_mp3 {
                 3
             } else {
                 4
@@ -1674,6 +1699,7 @@ mod tests {
             snipped: Some(snipped),
             format: Some(TranscodingFormat {
                 protocol: Some(protocol.to_string()),
+                mime_type: None,
             }),
         }
     }

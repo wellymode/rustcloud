@@ -40,6 +40,7 @@ pub enum ThemeMode {
 pub enum DownloadFormatPreference {
     Mp3,
     M4a,
+    Wav,
     Opus,
     #[default]
     #[serde(other)]

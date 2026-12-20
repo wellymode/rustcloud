@@ -571,6 +571,7 @@ impl AudioCache {
             Some("hq160") => StreamQuality::Hq160,
             Some("mp3") => StreamQuality::SqMp3,
             Some("opus") => StreamQuality::SqOpus,
+            Some("preview") => StreamQuality::Preview,
             _ => StreamQuality::Standard,
         }
     }
@@ -794,6 +795,10 @@ mod tests {
             !cache.quality_path(101).exists(),
             "evicted track quality sidecar must be removed"
         );
+
+        // Verify preview quality sidecar round-trips accurately.
+        cache.write_quality(303, StreamQuality::Preview);
+        assert_eq!(cache.read_quality(303), StreamQuality::Preview);
 
         let _ = fs::remove_dir_all(&dir);
     }

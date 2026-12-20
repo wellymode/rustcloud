@@ -586,7 +586,7 @@ impl RustCloudApp {
         self.downloading_track_ids.contains(&track_id)
     }
 
-    fn format_playlist_api_error(&self, err: &str) -> String {
+    fn format_api_write_error(&self, err: &str) -> String {
         if crate::api::catalog::is_captcha_blocked_error(err) {
             tr(
                 self.lang(),
@@ -2739,9 +2739,10 @@ impl RustCloudApp {
                                 }
                             }
                         }
+                        let readable = self.format_api_write_error(&err);
                         let msg = match self.lang() {
-                            Language::En => format!("Follow sync failed: {err}"),
-                            Language::Ru => format!("Ошибка подписки: {err}"),
+                            Language::En => format!("Follow sync failed: {readable}"),
+                            Language::Ru => format!("Ошибка подписки: {readable}"),
                         };
                         self.push_error(msg);
                     } else {
@@ -2894,7 +2895,7 @@ impl RustCloudApp {
                 }
                 AppEvent::CloudPlaylistCreateFailed(err) => {
                     self.playlist_exporting = false;
-                    let readable = self.format_playlist_api_error(&err);
+                    let readable = self.format_api_write_error(&err);
                     let msg = match self.lang() {
                         Language::En => format!("Playlist creation failed: {readable}"),
                         Language::Ru => format!("Не удалось создать плейлист: {readable}"),
@@ -2947,9 +2948,10 @@ impl RustCloudApp {
                             pl.sync_derived_fields();
                         }
                     }
+                    let readable = self.format_api_write_error(&error);
                     let msg = match self.lang() {
-                        Language::En => format!("Playlist sync failed: {error}"),
-                        Language::Ru => format!("Ошибка синхронизации плейлиста: {error}"),
+                        Language::En => format!("Playlist sync failed: {readable}"),
+                        Language::Ru => format!("Ошибка синхронизации плейлиста: {readable}"),
                     };
                     self.push_error(msg);
                 }
@@ -2971,9 +2973,10 @@ impl RustCloudApp {
                     if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
                         pl.title = revert_title;
                     }
+                    let readable = self.format_api_write_error(&error);
                     let msg = match self.lang() {
-                        Language::En => format!("Rename failed: {error}"),
-                        Language::Ru => format!("Ошибка переименования: {error}"),
+                        Language::En => format!("Rename failed: {readable}"),
+                        Language::Ru => format!("Ошибка переименования: {readable}"),
                     };
                     self.push_error(msg);
                 }
@@ -2989,9 +2992,10 @@ impl RustCloudApp {
                     ));
                 }
                 AppEvent::CloudPlaylistDeleteFailed(err) => {
+                    let readable = self.format_api_write_error(&err);
                     let msg = match self.lang() {
-                        Language::En => format!("Delete failed: {err}"),
-                        Language::Ru => format!("Ошибка удаления: {err}"),
+                        Language::En => format!("Delete failed: {readable}"),
+                        Language::Ru => format!("Ошибка удаления: {readable}"),
                     };
                     self.push_error(msg);
                 }
@@ -3002,7 +3006,7 @@ impl RustCloudApp {
                 } => {
                     self.playlist_like_busy.remove(&playlist.id);
                     if let Some(err) = error {
-                        let readable = self.format_playlist_api_error(&err);
+                        let readable = self.format_api_write_error(&err);
                         let msg = match self.lang() {
                             Language::En => format!("Failed to update playlist: {readable}"),
                             Language::Ru => format!("Не удалось обновить плейлист: {readable}"),
@@ -3070,9 +3074,10 @@ impl RustCloudApp {
                     error,
                 } => {
                     self.apply_liked_flag(track_id, revert_to);
+                    let readable = self.format_api_write_error(&error);
                     let msg = match self.lang() {
-                        Language::En => format!("Like sync failed: {error}"),
-                        Language::Ru => format!("Ошибка лайка: {error}"),
+                        Language::En => format!("Like sync failed: {readable}"),
+                        Language::Ru => format!("Ошибка лайка: {readable}"),
                     };
                     self.push_error(msg);
                 }

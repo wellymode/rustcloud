@@ -1,12 +1,16 @@
-//! Native track downloader and zero-bloat metadata/cover-art tagger.
+//! Native track downloader, streaming MP3/WAV transcoder, and zero-bloat metadata/cover-art tagger.
 //!
-//! Supports streaming disk-to-disk tagging with minimal RAM overhead for:
-//! - MP3 (`.mp3`) & ADTS AAC (`.aac`) via ID3v2.3 (`TIT2`, `TPE1`, `TPE2`, `TALB`, `TCON`, `TYER`, `COMM`, `WOAS`, `APIC`)
+//! Supports streaming disk-to-disk tagging and on-demand transcoding with minimal RAM overhead for:
+//! - MP3 (`.mp3`) & ADTS AAC (`.aac`) via ID3v2.3 (`TIT2`, `TPE1`, `TPE2`, `TALB`, `TCON`, `TYER`, `COMM`, `WOAS`, `APIC`),
+//!   automatically transcoding SoundCloud AAC/Opus streams via static `mp3lame-encoder` when `.mp3` is requested
 //! - M4A / MP4 / HLS fMP4 (`.m4a`) via ISO BMFF `moov -> udta -> meta -> hdlr + ilst` (`©nam`, `©ART`, `aART`, `©alb`, `©gen`, `©day`, `©cmt`, `covr`)
+//!   plus HLS `mvhd` / `tkhd` / `mvex -> mehd` duration repair
+//! - WAV (`.wav`) via streaming 16-bit PCM with RIFF `LIST/INFO` + embedded `id3 ` cover-art chunk
 //! - Ogg Opus (`.opus`) via RFC 7845 `OpusTags` + Vorbis `METADATA_BLOCK_PICTURE`
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -14,10 +18,12 @@ use std::sync::Mutex;
 use image::ImageFormat;
 use ogg::reading::PacketReader;
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
+use rodio::{Decoder, Source};
 
 use crate::api::stream::{is_streamable_audio_prefix, StreamSink};
 use crate::api::SoundCloudClient;
 use crate::audio::cache::AudioCache;
+use crate::audio::decode::{OpusSource, PanicSafeSource};
 use crate::config::{AppConfig, DownloadFormatPreference};
 use crate::models::{StreamQuality, Track};
 
@@ -71,6 +77,7 @@ pub struct TrackDownloadMeta {
     pub year: Option<String>,
     pub permalink_url: Option<String>,
     pub artwork_url: Option<String>,
+    pub duration_ms: u64,
     pub cover: Option<CoverImage>,
 }
 
@@ -280,6 +287,10 @@ pub fn detect_audio_format_from_bytes(head: &[u8]) -> Option<AudioFormat> {
 
 pub fn detect_audio_format_from_file(path: &Path) -> Result<AudioFormat, String> {
     let mut file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat audio file: {e}"))?
+        .len();
     let mut buf = [0u8; 4096];
     let n = file
         .read(&mut buf)
@@ -287,19 +298,35 @@ pub fn detect_audio_format_from_file(path: &Path) -> Result<AudioFormat, String>
     let head = &buf[..n];
 
     if head.starts_with(b"ID3") {
-        if let Some(skip) = id3v2_tag_total_len(head) {
-            if skip >= head.len() {
-                if file.seek(SeekFrom::Start(skip as u64)).is_ok() {
-                    let mut frame_hdr = [0u8; 4];
-                    if file.read(&mut frame_hdr).unwrap_or(0) >= 2
-                        && frame_hdr[0] == 0xff
-                        && (frame_hdr[1] & 0xf6) == 0xf0
-                    {
-                        return Ok(AudioFormat::Aac);
-                    }
-                }
+        // Walk past any stacked ID3v2 headers to accurately distinguish MP3 vs ADTS AAC.
+        let mut pos = 0u64;
+        while pos + 10 <= file_len {
+            if file.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let mut hdr = [0u8; 10];
+            if file.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let Some(skip) = id3v2_tag_total_len(&hdr) else {
+                break;
+            };
+            let next = pos.saturating_add(skip as u64);
+            if next >= file_len {
+                break;
+            }
+            pos = next;
+        }
+        if pos > 0 && file.seek(SeekFrom::Start(pos)).is_ok() {
+            let mut frame_hdr = [0u8; 4];
+            if file.read(&mut frame_hdr).unwrap_or(0) >= 2
+                && frame_hdr[0] == 0xff
+                && (frame_hdr[1] & 0xf6) == 0xf0
+            {
+                return Ok(AudioFormat::Aac);
             }
         }
+        return Ok(AudioFormat::Mp3);
     }
 
     detect_audio_format_from_bytes(head)
@@ -492,16 +519,33 @@ impl StreamSink for FileStreamSink {
     }
 }
 
-/// Checks whether a detected container format matches the user's requested format preference.
+/// Checks whether a cached audio file's container can satisfy `pref` (either natively or as
+/// a high-quality local decode source for MP3/WAV transcoding).
 pub fn format_matches_preference(
     actual: AudioFormat,
     pref: DownloadFormatPreference,
 ) -> bool {
     match pref {
-        DownloadFormatPreference::Auto => true,
-        DownloadFormatPreference::Mp3 => actual == AudioFormat::Mp3,
+        DownloadFormatPreference::Auto | DownloadFormatPreference::Wav => true,
+        // Native MP3 can be tagged directly; any other decoded container (e.g. cached HQ AAC)
+        // can be transcoded locally into high-bitrate MP3 without re-downloading.
+        DownloadFormatPreference::Mp3 => true,
         DownloadFormatPreference::M4a => matches!(actual, AudioFormat::M4a | AudioFormat::Aac),
         DownloadFormatPreference::Opus => matches!(actual, AudioFormat::Opus | AudioFormat::Ogg),
+    }
+}
+
+/// Determines the output container format produced for `source_format` given the user's `pref`.
+pub fn resolve_output_format(
+    source_format: AudioFormat,
+    pref: DownloadFormatPreference,
+) -> AudioFormat {
+    match pref {
+        DownloadFormatPreference::Mp3 => AudioFormat::Mp3,
+        DownloadFormatPreference::Wav => AudioFormat::Wav,
+        DownloadFormatPreference::Auto
+        | DownloadFormatPreference::M4a
+        | DownloadFormatPreference::Opus => source_format,
     }
 }
 
@@ -547,6 +591,14 @@ pub async fn download_track_with_metadata(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(default_download_dir);
+    let normalized_target = if target_path
+        .parent()
+        .is_none_or(|p| p.as_os_str().is_empty())
+    {
+        download_dir.join(&target_path)
+    } else {
+        target_path
+    };
 
     fs::create_dir_all(&download_dir)
         .map_err(|e| format!("Failed to create download directory: {e}"))?;
@@ -560,6 +612,7 @@ pub async fn download_track_with_metadata(
         year: extract_year(track.created_at.as_deref()),
         permalink_url: track.share_url(),
         artwork_url: track.artwork_url.clone(),
+        duration_ms: track.duration_ms,
         cover: None,
     };
 
@@ -597,7 +650,8 @@ pub async fn download_track_with_metadata(
         }
     });
 
-    // 3. Resolve audio source: reuse non-preview local cache hit only if it matches `format_pref`.
+    // 3. Resolve audio source: reuse non-preview local cache hit when compatible with `format_pref`.
+    let track_dur_ms = track.duration_ms;
     let cached_source = {
         let c = cache.clone();
         let tid = track.id;
@@ -607,6 +661,13 @@ pub async fn download_track_with_metadata(
                 return None;
             }
             let fmt = detect_audio_format_from_file(&path).ok()?;
+            // Guard against legacy 30s preview MP3 files cached before preview protection.
+            if track_dur_ms >= 50_000
+                && fmt == AudioFormat::Mp3
+                && fs::metadata(&path).is_ok_and(|m| m.len() < 520_000)
+            {
+                return None;
+            }
             if !format_matches_preference(fmt, format_pref) {
                 return None;
             }
@@ -651,6 +712,13 @@ pub async fn download_track_with_metadata(
             return Err("Full track is unavailable (Go+ / 30s preview only)".to_string());
         }
 
+        if let Some(secs) = outcome.resolved_duration_secs {
+            let ms = (secs * 1000.0).round() as u64;
+            if ms > meta.duration_ms {
+                meta.duration_ms = ms;
+            }
+        }
+
         if let Err(err) = sink.finish() {
             let _ = fs::remove_file(&part_path);
             cover_task.abort();
@@ -662,11 +730,13 @@ pub async fn download_track_with_metadata(
 
     meta.cover = cover_task.await.ok().flatten();
 
-    // 4. Detect format, embed metadata + cover art into a temporary output file, and commit atomically.
+    // 4. Detect source format, transcode if requested (MP3/WAV) & embed metadata + cover art
+    //    into a temporary output file, then commit atomically to the final path.
     let dir_clone = download_dir.clone();
     let tid = track.id;
     let res = tokio::task::spawn_blocking(move || {
-        let format = detect_audio_format_from_file(&raw_audio_path)?;
+        let source_format = detect_audio_format_from_file(&raw_audio_path)?;
+        let out_format = resolve_output_format(source_format, format_pref);
         let tmp_out = dir_clone.join(format!(
             ".rustcloud_out_{}_{}_{}.tmp",
             tid,
@@ -674,13 +744,14 @@ pub async fn download_track_with_metadata(
             seq
         ));
 
-        let tag_result = write_tagged_audio(&raw_audio_path, &tmp_out, format, &meta);
-        if let Err(err) = tag_result {
+        let write_result =
+            write_output_audio(&raw_audio_path, &tmp_out, source_format, out_format, &meta);
+        if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_out);
             return Err(err);
         }
 
-        let final_path = resolve_final_output_path(&target_path, format);
+        let final_path = resolve_final_output_path(&normalized_target, out_format);
         if let Err(err) = fs::rename(&tmp_out, &final_path) {
             let _ = fs::remove_file(&final_path);
             if let Err(retry_err) = fs::rename(&tmp_out, &final_path) {
@@ -702,6 +773,24 @@ pub async fn download_track_with_metadata(
     res
 }
 
+/// Writes `input_path` (`source_format`) to `output_path` (`target_format`) with embedded
+/// metadata & cover art, transcoding via streaming PCM when `target_format` requires MP3 or WAV.
+pub fn write_output_audio(
+    input_path: &Path,
+    output_path: &Path,
+    source_format: AudioFormat,
+    target_format: AudioFormat,
+    meta: &TrackDownloadMeta,
+) -> Result<(), String> {
+    if target_format == AudioFormat::Mp3 && source_format != AudioFormat::Mp3 {
+        return transcode_to_mp3_with_id3(input_path, output_path, source_format, meta);
+    }
+    if target_format == AudioFormat::Wav {
+        return transcode_to_wav_with_tags(input_path, output_path, source_format, meta);
+    }
+    write_tagged_audio(input_path, output_path, source_format, meta)
+}
+
 /// Writes `input_path` to `output_path` with embedded metadata & cover art for `format`.
 pub fn write_tagged_audio(
     input_path: &Path,
@@ -719,6 +808,322 @@ pub fn write_tagged_audio(
                 .map_err(|e| format!("Failed to copy audio file: {e}"))
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0. Streaming PCM Transcoders (MP3 via static LAME, WAV via pure Rust)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const TRANSCODE_CHUNK_FRAMES: usize = 4096;
+
+#[inline]
+fn f32_sample_to_i16(sample: f32) -> i16 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+fn open_pcm_stream(
+    input_path: &Path,
+    source_format: AudioFormat,
+) -> Result<(Box<dyn Source + Send>, u16, u32), String> {
+    let file = File::open(input_path).map_err(|e| format!("Failed to open source audio: {e}"))?;
+    let byte_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat source audio: {e}"))?
+        .len();
+    let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+
+    if source_format == AudioFormat::Opus {
+        let src = OpusSource::from_reader(reader)?;
+        let safe = PanicSafeSource::try_new(src)?;
+        let ch = safe.channels().get();
+        let sr = safe.sample_rate().get();
+        Ok((Box::new(safe), ch, sr))
+    } else {
+        let mut builder = Decoder::builder().with_data(reader).with_seekable(true);
+        if byte_len > 0 {
+            builder = builder.with_byte_len(byte_len);
+        }
+        let src = builder
+            .build()
+            .map_err(|e| format!("Failed to decode audio for transcoding: {e}"))?;
+        let safe = PanicSafeSource::try_new(src)?;
+        let ch = safe.channels().get();
+        let sr = safe.sample_rate().get();
+        Ok((Box::new(safe), ch, sr))
+    }
+}
+
+/// Decodes `input_path` (`M4a`, `Opus`, `Aac`, `Ogg`, `Flac`, `Wav`) in small streaming chunks,
+/// encodes to CBR 256 kbps MP3 via static `libmp3lame`, and prepends our full UTF-16 ID3v2.3 tag
+/// with 500×500 cover art. Peak RAM overhead is ~64 KB.
+pub fn transcode_to_mp3_with_id3(
+    input_path: &Path,
+    output_path: &Path,
+    source_format: AudioFormat,
+    meta: &TrackDownloadMeta,
+) -> Result<(), String> {
+    use mp3lame_encoder::{Bitrate, Builder, FlushGap, InterleavedPcm, MonoPcm, Quality, VbrMode};
+
+    let (mut pcm, in_channels, sample_rate) = open_pcm_stream(input_path, source_format)?;
+    let out_channels: u8 = if in_channels <= 1 { 1 } else { 2 };
+
+    let mut builder =
+        Builder::new().ok_or_else(|| "Failed to allocate MP3 encoder".to_string())?;
+    builder
+        .set_num_channels(out_channels)
+        .map_err(|e| format!("MP3 channels error: {e}"))?;
+    builder
+        .set_sample_rate(sample_rate)
+        .map_err(|e| format!("MP3 sample rate error: {e}"))?;
+    builder
+        .set_brate(Bitrate::Kbps256)
+        .map_err(|e| format!("MP3 bitrate error: {e}"))?;
+    builder
+        .set_quality(Quality::NearBest)
+        .map_err(|e| format!("MP3 quality error: {e}"))?;
+    builder
+        .set_vbr_mode(VbrMode::Off)
+        .map_err(|e| format!("MP3 VBR mode error: {e}"))?;
+    builder
+        .set_to_write_vbr_tag(false)
+        .map_err(|e| format!("MP3 tag config error: {e}"))?;
+    let mut encoder = builder
+        .build()
+        .map_err(|e| format!("Failed to initialize MP3 encoder: {e}"))?;
+
+    let dst =
+        File::create(output_path).map_err(|e| format!("Failed to create output MP3: {e}"))?;
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, dst);
+
+    // Prepend full UTF-16 ID3v2.3 metadata & 500x500 cover art before audio frames.
+    let id3 = build_id3v23_tag(meta);
+    writer
+        .write_all(&id3)
+        .map_err(|e| format!("Failed to write ID3v2 tag: {e}"))?;
+
+    let in_ch = usize::from(in_channels.max(1));
+    let out_ch = usize::from(out_channels);
+    let mut pcm_chunk = Vec::<i16>::with_capacity(TRANSCODE_CHUNK_FRAMES * out_ch);
+    let mp3_cap = mp3lame_encoder::max_required_buffer_size(TRANSCODE_CHUNK_FRAMES).max(16 * 1024);
+    let mut mp3_buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); mp3_cap];
+    let mut total_frames = 0u64;
+
+    loop {
+        pcm_chunk.clear();
+        for _ in 0..TRANSCODE_CHUNK_FRAMES {
+            let Some(s0) = pcm.next() else {
+                break;
+            };
+            if out_ch == 1 {
+                pcm_chunk.push(f32_sample_to_i16(s0));
+            } else {
+                let s1 = pcm.next().unwrap_or(s0);
+                pcm_chunk.push(f32_sample_to_i16(s0));
+                pcm_chunk.push(f32_sample_to_i16(s1));
+                for _ in 2..in_ch {
+                    let _ = pcm.next();
+                }
+            }
+        }
+        if pcm_chunk.is_empty() {
+            break;
+        }
+        total_frames += (pcm_chunk.len() / out_ch) as u64;
+
+        let encoded = if out_ch == 1 {
+            encoder.encode(MonoPcm(&pcm_chunk), &mut mp3_buf)
+        } else {
+            encoder.encode(InterleavedPcm(&pcm_chunk), &mut mp3_buf)
+        }
+        .map_err(|e| format!("MP3 encode error: {e}"))?;
+
+        if encoded > 0 {
+            // SAFETY: `mp3lame_encoder::Encoder::encode` initializes the first `encoded` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(mp3_buf.as_ptr().cast::<u8>(), encoded) };
+            writer
+                .write_all(slice)
+                .map_err(|e| format!("Failed to write MP3 frames: {e}"))?;
+        }
+    }
+
+    if total_frames == 0 {
+        return Err("Source audio decoded zero samples".to_string());
+    }
+
+    let flushed = encoder
+        .flush::<FlushGap>(&mut mp3_buf)
+        .map_err(|e| format!("MP3 flush error: {e}"))?;
+    if flushed > 0 {
+        // SAFETY: `mp3lame_encoder::Encoder::flush` initializes the first `flushed` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(mp3_buf.as_ptr().cast::<u8>(), flushed) };
+        writer
+            .write_all(slice)
+            .map_err(|e| format!("Failed to write trailing MP3 frames: {e}"))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush output MP3: {e}"))?;
+    Ok(())
+}
+
+fn push_riff_info_subchunk(out: &mut Vec<u8>, fourcc: &[u8; 4], text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len() + 1; // NUL-terminated
+    let Ok(len32) = u32::try_from(len) else {
+        return;
+    };
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&len32.to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.push(0);
+    if len % 2 == 1 {
+        out.push(0); // RIFF word alignment
+    }
+}
+
+/// Decodes `input_path` to streaming 16-bit PCM WAV and appends RIFF `LIST/INFO` metadata
+/// plus an embedded `id3 ` chunk (full UTF-16 tags + 500×500 cover art).
+pub fn transcode_to_wav_with_tags(
+    input_path: &Path,
+    output_path: &Path,
+    source_format: AudioFormat,
+    meta: &TrackDownloadMeta,
+) -> Result<(), String> {
+    let (mut pcm, in_channels, sample_rate) = open_pcm_stream(input_path, source_format)?;
+    let out_channels: u16 = if in_channels <= 1 { 1 } else { 2 };
+    let in_ch = usize::from(in_channels.max(1));
+    let out_ch = usize::from(out_channels);
+
+    let dst =
+        File::create(output_path).map_err(|e| format!("Failed to create output WAV: {e}"))?;
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, dst);
+
+    let block_align = out_channels * 2;
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&out_channels.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    header[36..40].copy_from_slice(b"data");
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("Failed to write WAV header: {e}"))?;
+
+    let mut byte_chunk = Vec::<u8>::with_capacity(TRANSCODE_CHUNK_FRAMES * out_ch * 2);
+    let mut data_bytes = 0u64;
+
+    loop {
+        byte_chunk.clear();
+        for _ in 0..TRANSCODE_CHUNK_FRAMES {
+            let Some(s0) = pcm.next() else {
+                break;
+            };
+            if out_ch == 1 {
+                byte_chunk.extend_from_slice(&f32_sample_to_i16(s0).to_le_bytes());
+            } else {
+                let s1 = pcm.next().unwrap_or(s0);
+                byte_chunk.extend_from_slice(&f32_sample_to_i16(s0).to_le_bytes());
+                byte_chunk.extend_from_slice(&f32_sample_to_i16(s1).to_le_bytes());
+                for _ in 2..in_ch {
+                    let _ = pcm.next();
+                }
+            }
+        }
+        if byte_chunk.is_empty() {
+            break;
+        }
+        data_bytes = data_bytes.saturating_add(byte_chunk.len() as u64);
+        writer
+            .write_all(&byte_chunk)
+            .map_err(|e| format!("Failed to write WAV PCM data: {e}"))?;
+    }
+
+    if data_bytes == 0 {
+        return Err("Source audio decoded zero samples".to_string());
+    }
+    if data_bytes % 2 == 1 {
+        writer
+            .write_all(&[0u8])
+            .map_err(|e| format!("Failed to pad WAV data chunk: {e}"))?;
+    }
+
+    // Append standard RIFF LIST/INFO metadata.
+    let mut info = Vec::with_capacity(256);
+    info.extend_from_slice(b"INFO");
+    push_riff_info_subchunk(&mut info, b"INAM", &meta.title);
+    push_riff_info_subchunk(&mut info, b"IART", &meta.artist);
+    if let Some(ref album) = meta.album {
+        push_riff_info_subchunk(&mut info, b"IPRD", album);
+    }
+    if let Some(ref genre) = meta.genre {
+        push_riff_info_subchunk(&mut info, b"IGNR", genre);
+    }
+    if let Some(ref year) = meta.year {
+        push_riff_info_subchunk(&mut info, b"ICRD", year);
+    }
+    if let Some(ref url) = meta.permalink_url {
+        push_riff_info_subchunk(&mut info, b"ICMT", url);
+    }
+    if info.len() > 4 {
+        writer
+            .write_all(b"LIST")
+            .and_then(|_| writer.write_all(&(info.len() as u32).to_le_bytes()))
+            .and_then(|_| writer.write_all(&info))
+            .map_err(|e| format!("Failed to write WAV INFO chunk: {e}"))?;
+    }
+
+    // Append standard `id3 ` RIFF chunk for cover art & full UTF-16 metadata.
+    let id3 = build_id3v23_tag(meta);
+    if let Ok(id3_len) = u32::try_from(id3.len()) {
+        writer
+            .write_all(b"id3 ")
+            .and_then(|_| writer.write_all(&id3_len.to_le_bytes()))
+            .and_then(|_| writer.write_all(&id3))
+            .and_then(|_| {
+                if id3.len() % 2 == 1 {
+                    writer.write_all(&[0u8])
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| format!("Failed to write WAV id3 chunk: {e}"))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush output WAV: {e}"))?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| format!("Failed to unwrap WAV writer: {e}"))?;
+    let total_file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat output WAV: {e}"))?
+        .len();
+    let riff_size = total_file_len.saturating_sub(8).min(u64::from(u32::MAX)) as u32;
+    let data_size = data_bytes.min(u64::from(u32::MAX)) as u32;
+
+    file.seek(SeekFrom::Start(4))
+        .and_then(|_| file.write_all(&riff_size.to_le_bytes()))
+        .and_then(|_| file.seek(SeekFrom::Start(40)))
+        .and_then(|_| file.write_all(&data_size.to_le_bytes()))
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("Failed to finalize WAV header sizes: {e}"))?;
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1159,6 +1564,145 @@ fn copy_exact_range(
     Ok(())
 }
 
+/// Repairs zero duration fields inside SoundCloud HLS fMP4 `moov` boxes (`mvhd`, `trak -> tkhd`,
+/// and `mvex -> mehd`) so Windows Explorer and media players display the true track length
+/// instead of `00:00`.
+fn repair_fmp4_moov_durations(moov_payload: &mut Vec<u8>, duration_ms: u64) {
+    if duration_ms == 0 {
+        return;
+    }
+
+    // 1. Read `mvhd.timescale` and patch `mvhd.duration` if currently 0.
+    let mut movie_duration = 0u64;
+    let mut pos = 0usize;
+    while let Some((size, hdr_len, btype)) = parse_slice_box_header(moov_payload, pos) {
+        if &btype == b"mvhd" {
+            let body = &mut moov_payload[pos + hdr_len..pos + size];
+            if !body.is_empty() {
+                let ver = body[0];
+                if ver == 0 && body.len() >= 20 {
+                    let movie_timescale =
+                        u32::from_be_bytes([body[12], body[13], body[14], body[15]]);
+                    let cur_dur = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+                    if movie_timescale > 0 {
+                        let computed = ((u128::from(duration_ms) * u128::from(movie_timescale))
+                            / 1000)
+                            .min(u128::from(u32::MAX)) as u32;
+                        movie_duration = u64::from(if cur_dur > 0 { cur_dur } else { computed });
+                        if cur_dur == 0 && computed > 0 {
+                            body[16..20].copy_from_slice(&computed.to_be_bytes());
+                        }
+                    }
+                } else if ver == 1 && body.len() >= 32 {
+                    let movie_timescale =
+                        u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+                    let cur_dur = u64::from_be_bytes(body[24..32].try_into().unwrap());
+                    if movie_timescale > 0 {
+                        let computed =
+                            ((u128::from(duration_ms) * u128::from(movie_timescale)) / 1000) as u64;
+                        movie_duration = if cur_dur > 0 { cur_dur } else { computed };
+                        if cur_dur == 0 && computed > 0 {
+                            body[24..32].copy_from_slice(&computed.to_be_bytes());
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        pos += size;
+    }
+
+    if movie_duration == 0 {
+        return;
+    }
+
+    // 2. Patch zero `tkhd.duration` inside any `trak`, and patch or insert `mehd` inside `mvex`.
+    let mut rebuilt = Vec::with_capacity(moov_payload.len() + 24);
+    let mut changed_layout = false;
+    let mut pos = 0usize;
+    while let Some((size, hdr_len, btype)) = parse_slice_box_header(moov_payload, pos) {
+        if &btype == b"trak" {
+            let mut trak_body = moov_payload[pos + hdr_len..pos + size].to_vec();
+            let mut tpos = 0usize;
+            while let Some((tsize, thdr, ttype)) = parse_slice_box_header(&trak_body, tpos) {
+                if &ttype == b"tkhd" {
+                    let tkhd = &mut trak_body[tpos + thdr..tpos + tsize];
+                    if !tkhd.is_empty() {
+                        let ver = tkhd[0];
+                        if ver == 0 && tkhd.len() >= 24 {
+                            let cur = u32::from_be_bytes([tkhd[20], tkhd[21], tkhd[22], tkhd[23]]);
+                            if cur == 0 {
+                                let d32 = movie_duration.min(u64::from(u32::MAX)) as u32;
+                                tkhd[20..24].copy_from_slice(&d32.to_be_bytes());
+                            }
+                        } else if ver == 1 && tkhd.len() >= 36 {
+                            let cur = u64::from_be_bytes(tkhd[28..36].try_into().unwrap());
+                            if cur == 0 {
+                                tkhd[28..36].copy_from_slice(&movie_duration.to_be_bytes());
+                            }
+                        }
+                    }
+                }
+                tpos += tsize;
+            }
+            rebuilt.extend_from_slice(&make_mp4_box(b"trak", &trak_body));
+        } else if &btype == b"mvex" {
+            let mvex_body = &moov_payload[pos + hdr_len..pos + size];
+            let mut new_mvex = Vec::with_capacity(mvex_body.len() + 16);
+            let mut saw_mehd = false;
+            let mut mpos = 0usize;
+            while let Some((msize, mhdr, mtype)) = parse_slice_box_header(mvex_body, mpos) {
+                if &mtype == b"mehd" {
+                    saw_mehd = true;
+                    let mut mehd_body = mvex_body[mpos + mhdr..mpos + msize].to_vec();
+                    if !mehd_body.is_empty() {
+                        if mehd_body[0] == 0 && mehd_body.len() >= 8 {
+                            let cur = u32::from_be_bytes([
+                                mehd_body[4],
+                                mehd_body[5],
+                                mehd_body[6],
+                                mehd_body[7],
+                            ]);
+                            if cur == 0 {
+                                let d32 = movie_duration.min(u64::from(u32::MAX)) as u32;
+                                mehd_body[4..8].copy_from_slice(&d32.to_be_bytes());
+                            }
+                        } else if mehd_body[0] == 1 && mehd_body.len() >= 12 {
+                            let cur = u64::from_be_bytes(mehd_body[4..12].try_into().unwrap());
+                            if cur == 0 {
+                                mehd_body[4..12].copy_from_slice(&movie_duration.to_be_bytes());
+                            }
+                        }
+                    }
+                    new_mvex.extend_from_slice(&make_mp4_box(b"mehd", &mehd_body));
+                } else {
+                    new_mvex.extend_from_slice(&mvex_body[mpos..mpos + msize]);
+                }
+                mpos += msize;
+            }
+            if !saw_mehd {
+                let d32 = movie_duration.min(u64::from(u32::MAX)) as u32;
+                let mut mehd_payload = [0u8; 8];
+                mehd_payload[4..8].copy_from_slice(&d32.to_be_bytes());
+                let mehd_box = make_mp4_box(b"mehd", &mehd_payload);
+                let mut with_mehd = Vec::with_capacity(mehd_box.len() + new_mvex.len());
+                with_mehd.extend_from_slice(&mehd_box);
+                with_mehd.extend_from_slice(&new_mvex);
+                new_mvex = with_mehd;
+                changed_layout = true;
+            }
+            rebuilt.extend_from_slice(&make_mp4_box(b"mvex", &new_mvex));
+        } else {
+            rebuilt.extend_from_slice(&moov_payload[pos..pos + size]);
+        }
+        pos += size;
+    }
+
+    if changed_layout || rebuilt.len() == moov_payload.len() {
+        *moov_payload = rebuilt;
+    }
+}
+
 fn tag_mp4_file(
     input_path: &Path,
     output_path: &Path,
@@ -1203,9 +1747,9 @@ fn tag_mp4_file(
     src.read_exact(&mut moov_payload)
         .map_err(|e| format!("Read moov failed: {e}"))?;
 
-    // Rebuild `moov` children replacing any existing `udta`.
+    // Rebuild `moov` children replacing any existing `udta`, and repair HLS fMP4 0-duration headers.
     let udta_box = build_mp4_udta_box(meta);
-    let mut new_moov_payload = Vec::with_capacity(moov_payload.len() + udta_box.len());
+    let mut new_moov_payload = Vec::with_capacity(moov_payload.len() + udta_box.len() + 16);
     let mut pos = 0usize;
     while let Some((c_size, _c_hdr, c_type)) = parse_slice_box_header(&moov_payload, pos) {
         if &c_type != b"udta" {
@@ -1213,6 +1757,7 @@ fn tag_mp4_file(
         }
         pos += c_size;
     }
+    repair_fmp4_moov_durations(&mut new_moov_payload, meta.duration_ms);
     new_moov_payload.extend_from_slice(&udta_box);
 
     let new_moov_total_len = 8u64 + new_moov_payload.len() as u64;
@@ -1440,6 +1985,7 @@ mod tests {
             year: Some("2025".to_string()),
             permalink_url: Some("https://soundcloud.com/klangwerk/midnight-echo".to_string()),
             artwork_url: None,
+            duration_ms: 216_144,
             cover: with_cover.then(|| CoverImage {
                 bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'],
                 mime: "image/jpeg",
@@ -1478,8 +2024,21 @@ mod tests {
             PathBuf::from("C:/Music/song.opus")
         );
         assert!(format_matches_preference(AudioFormat::Mp3, DownloadFormatPreference::Mp3));
-        assert!(!format_matches_preference(AudioFormat::M4a, DownloadFormatPreference::Mp3));
+        assert!(format_matches_preference(AudioFormat::M4a, DownloadFormatPreference::Mp3));
+        assert!(!format_matches_preference(AudioFormat::Mp3, DownloadFormatPreference::M4a));
         assert!(format_matches_preference(AudioFormat::Opus, DownloadFormatPreference::Auto));
+        assert_eq!(
+            resolve_output_format(AudioFormat::M4a, DownloadFormatPreference::Mp3),
+            AudioFormat::Mp3
+        );
+        assert_eq!(
+            resolve_output_format(AudioFormat::M4a, DownloadFormatPreference::Wav),
+            AudioFormat::Wav
+        );
+        assert_eq!(
+            resolve_output_format(AudioFormat::M4a, DownloadFormatPreference::Auto),
+            AudioFormat::M4a
+        );
     }
 
     #[test]
@@ -1686,5 +2245,115 @@ mod tests {
             .expect("tagged opus file must remain decodable");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcodes_audio_to_mp3_and_wav_with_id3_tags_and_playable_audio() {
+        use mp3lame_encoder::{Bitrate, Builder, FlushGap, InterleavedPcm, Quality, VbrMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustcloud_dl_transcode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let src_mp3 = dir.join("tone.mp3");
+        let out_mp3 = dir.join("out.mp3");
+        let out_wav = dir.join("out.wav");
+
+        // Synthesize a valid 0.25s 440 Hz stereo MP3 source file.
+        let sr = 44_100u32;
+        let frames = (sr / 4) as usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s =
+                ((i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 14_000.0) as i16;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let mut b = Builder::new().unwrap();
+        b.set_num_channels(2).unwrap();
+        b.set_sample_rate(sr).unwrap();
+        b.set_brate(Bitrate::Kbps192).unwrap();
+        b.set_quality(Quality::NearBest).unwrap();
+        b.set_vbr_mode(VbrMode::Off).unwrap();
+        b.set_to_write_vbr_tag(false).unwrap();
+        let mut enc = b.build().unwrap();
+        let mut raw_mp3 = Vec::new();
+        let mut out_buf =
+            vec![MaybeUninit::uninit(); mp3lame_encoder::max_required_buffer_size(frames)];
+        let n1 = enc.encode(InterleavedPcm(&pcm), &mut out_buf).unwrap();
+        raw_mp3.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n1)
+        });
+        let n2 = enc.flush::<FlushGap>(&mut out_buf).unwrap();
+        raw_mp3.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n2)
+        });
+        fs::write(&src_mp3, &raw_mp3).unwrap();
+
+        let meta = sample_meta(true);
+
+        // 1. Transcode into CBR 256k MP3 with full ID3v2.3 + cover art.
+        transcode_to_mp3_with_id3(&src_mp3, &out_mp3, AudioFormat::Mp3, &meta).unwrap();
+        assert_eq!(detect_audio_format_from_file(&out_mp3).unwrap(), AudioFormat::Mp3);
+        let mp3_bytes = fs::read(&out_mp3).unwrap();
+        assert_eq!(&mp3_bytes[0..5], b"ID3\x03\x00");
+        assert!(mp3_bytes.windows(4).any(|w| w == b"TIT2"));
+        assert!(mp3_bytes.windows(4).any(|w| w == b"APIC"));
+
+        let decoded = Decoder::try_from(File::open(&out_mp3).unwrap())
+            .expect("transcoded MP3 must decode cleanly");
+        assert_eq!(decoded.sample_rate().get(), sr);
+        let peak = decoded
+            .take(12_000)
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak > 0.1, "transcoded MP3 audio must not be silent (peak={peak})");
+
+        // 2. Transcode into WAV with RIFF LIST/INFO + embedded id3 cover-art chunk.
+        write_output_audio(&src_mp3, &out_wav, AudioFormat::Mp3, AudioFormat::Wav, &meta).unwrap();
+        let wav_out = fs::read(&out_wav).unwrap();
+        assert_eq!(&wav_out[0..4], b"RIFF");
+        assert_eq!(&wav_out[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav_out[24..28].try_into().unwrap()), sr);
+        let data_len = u32::from_le_bytes(wav_out[40..44].try_into().unwrap()) as usize;
+        assert!(data_len > 16_000, "WAV data payload must be non-empty");
+        let wav_peak = wav_out[44..44 + data_len.min(16_000)]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(wav_peak > 3_000, "WAV PCM samples must not be silent (peak={wav_peak})");
+        assert!(wav_out.windows(4).any(|w| w == b"INFO"));
+        assert!(wav_out.windows(4).any(|w| w == b"id3 "));
+        assert!(wav_out.windows(4).any(|w| w == b"APIC"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_tagger_repairs_zero_hls_fmp4_duration_in_mvhd_and_mvex() {
+        let mut mvhd_body = vec![0u8; 100];
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
+        mvhd_body[16..20].copy_from_slice(&0u32.to_be_bytes()); // HLS duration = 0
+        let mvhd = make_mp4_box(b"mvhd", &mvhd_body);
+        let trex = make_mp4_box(b"trex", &[0u8; 24]);
+        let mvex = make_mp4_box(b"mvex", &trex);
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&mvhd);
+        moov_payload.extend_from_slice(&mvex);
+
+        repair_fmp4_moov_durations(&mut moov_payload, 216_144);
+
+        // mvhd duration at offset 8 + 16 = 24 must now be 216_144
+        assert_eq!(
+            u32::from_be_bytes(moov_payload[24..28].try_into().unwrap()),
+            216_144
+        );
+        // mvex must now contain an inserted `mehd` box with fragment_duration = 216_144
+        let mehd_pos = moov_payload.windows(4).position(|w| w == b"mehd").unwrap();
+        assert_eq!(
+            u32::from_be_bytes(moov_payload[mehd_pos + 8..mehd_pos + 12].try_into().unwrap()),
+            216_144
+        );
     }
 }

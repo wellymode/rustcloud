@@ -13,7 +13,7 @@ pub struct SaveDialogSelection {
 }
 
 /// Resolves the final `(path, format)` chosen from a Save As dialog's 1-based filter index
-/// (`1 = Auto`, `2 = MP3`, `3 = M4A`, `4 = Opus`) and any extension typed by the user.
+/// (`1 = Auto`, `2 = MP3`, `3 = M4A`, `4 = WAV`) and any extension explicitly typed by the user.
 pub fn resolve_save_dialog_choice(
     raw_path: PathBuf,
     filter_index: u32,
@@ -26,19 +26,20 @@ pub fn resolve_save_dialog_choice(
     let filter_fmt = match filter_index {
         2 => DownloadFormatPreference::Mp3,
         3 => DownloadFormatPreference::M4a,
-        4 => DownloadFormatPreference::Opus,
+        4 => DownloadFormatPreference::Wav,
         _ => DownloadFormatPreference::Auto,
     };
 
-    let format = match filter_fmt {
-        DownloadFormatPreference::Auto => match ext_lower.as_deref() {
-            Some("mp3") => DownloadFormatPreference::Mp3,
-            Some("m4a" | "mp4" | "aac") => DownloadFormatPreference::M4a,
-            Some("opus" | "ogg") => DownloadFormatPreference::Opus,
-            _ => DownloadFormatPreference::Auto,
-        },
-        explicit => explicit,
+    // An explicitly typed recognized audio extension always wins over a stale dropdown index.
+    let typed_fmt = match ext_lower.as_deref() {
+        Some("mp3") => Some(DownloadFormatPreference::Mp3),
+        Some("m4a" | "mp4" | "aac") => Some(DownloadFormatPreference::M4a),
+        Some("wav") => Some(DownloadFormatPreference::Wav),
+        Some("opus" | "ogg") => Some(DownloadFormatPreference::Opus),
+        _ => None,
     };
+
+    let format = typed_fmt.unwrap_or(filter_fmt);
 
     SaveDialogSelection {
         path: raw_path,
@@ -361,7 +362,7 @@ mod win {
     }
 
     /// Opens the native Windows Save As dialog (`comdlg32.dll!GetSaveFileNameW`) with format
-    /// filters (`Auto`, `MP3`, `M4A / AAC HQ`, `Opus`). Returns `None` if cancelled.
+    /// filters (`Auto`, `MP3`, `M4A / AAC HQ`, `WAV`). Returns `None` if cancelled.
     pub fn pick_save_track_path(
         initial_dir: &Path,
         suggested_stem: &str,
@@ -375,11 +376,11 @@ mod win {
             Language::Ru => "Сохранить трек как",
         };
         let auto_label = match lang {
-            Language::En => "Best available quality (Auto)",
-            Language::Ru => "Лучшее качество (Авто)",
+            Language::En => "Original quality (Auto)",
+            Language::Ru => "Оригинал (Авто)",
         };
         let filter_raw = format!(
-            "{auto_label}\0*.*\0MP3 Audio (*.mp3)\0*.mp3\0M4A / AAC HQ (*.m4a)\0*.m4a\0Opus Audio (*.opus)\0*.opus\0\0"
+            "{auto_label}\0*.*\0MP3 Audio (*.mp3)\0*.mp3\0M4A / AAC HQ (*.m4a)\0*.m4a\0WAV Audio (*.wav)\0*.wav\0\0"
         );
         let filter_w: Vec<u16> = filter_raw.encode_utf16().collect();
         let title_w = to_wide_nul(title_str);
@@ -387,29 +388,27 @@ mod win {
         let init_dir_w = to_wide_nul(&init_dir_str);
 
         let initial_filter_index = match default_format {
-            DownloadFormatPreference::Auto => 1,
+            DownloadFormatPreference::Auto | DownloadFormatPreference::Opus => 1,
             DownloadFormatPreference::Mp3 => 2,
             DownloadFormatPreference::M4a => 3,
-            DownloadFormatPreference::Opus => 4,
+            DownloadFormatPreference::Wav => 4,
         };
+        // Non-null `lpstr_def_ext` (empty string for Auto) instructs Windows Save As to
+        // dynamically append the selected filter's extension when switching dropdown items.
         let def_ext_w = match default_format {
-            DownloadFormatPreference::Mp3 => Some(to_wide_nul("mp3")),
-            DownloadFormatPreference::M4a => Some(to_wide_nul("m4a")),
-            DownloadFormatPreference::Opus => Some(to_wide_nul("opus")),
-            DownloadFormatPreference::Auto => None,
+            DownloadFormatPreference::Mp3 => to_wide_nul("mp3"),
+            DownloadFormatPreference::M4a => to_wide_nul("m4a"),
+            DownloadFormatPreference::Wav => to_wide_nul("wav"),
+            DownloadFormatPreference::Auto | DownloadFormatPreference::Opus => to_wide_nul(""),
         };
 
         let mut file_buf = vec![0u16; 4096];
-        let initial_name = match default_format {
-            DownloadFormatPreference::Mp3 => format!("{suggested_stem}.mp3"),
-            DownloadFormatPreference::M4a => format!("{suggested_stem}.m4a"),
-            DownloadFormatPreference::Opus => format!("{suggested_stem}.opus"),
-            DownloadFormatPreference::Auto => suggested_stem.to_string(),
-        };
+        // Pre-fill stem without baking in a stale extension so changing the dropdown cleanly
+        // picks the target format instead of leaving the previous format's extension behind.
         let max_name = file_buf.len() - 1;
         for (dst, src) in file_buf
             .iter_mut()
-            .zip(initial_name.encode_utf16().take(max_name))
+            .zip(suggested_stem.encode_utf16().take(max_name))
         {
             *dst = src;
         }
@@ -435,7 +434,7 @@ mod win {
                 | OFN_HIDEREADONLY,
             n_file_offset: 0,
             n_file_extension: 0,
-            lpstr_def_ext: def_ext_w.as_ref().map_or(null(), |v| v.as_ptr()),
+            lpstr_def_ext: def_ext_w.as_ptr(),
             l_cust_data: 0,
             lpfn_hook: 0,
             lp_template_name: null(),
@@ -494,6 +493,7 @@ mod stub {
         let default_name = match default_format {
             DownloadFormatPreference::Mp3 => format!("{suggested_stem}.mp3"),
             DownloadFormatPreference::M4a => format!("{suggested_stem}.m4a"),
+            DownloadFormatPreference::Wav => format!("{suggested_stem}.wav"),
             DownloadFormatPreference::Opus => format!("{suggested_stem}.opus"),
             DownloadFormatPreference::Auto => suggested_stem.to_string(),
         };
@@ -505,10 +505,10 @@ mod stub {
                 "--confirm-overwrite",
                 "--filename",
                 &fallback_path.to_string_lossy(),
-                "--file-filter=Best quality (Auto) | *",
+                "--file-filter=Original quality (Auto) | *",
                 "--file-filter=MP3 (*.mp3) | *.mp3",
                 "--file-filter=M4A / AAC (*.m4a) | *.m4a",
-                "--file-filter=Opus (*.opus) | *.opus",
+                "--file-filter=WAV (*.wav) | *.wav",
             ])
             .output()
         {
@@ -603,11 +603,19 @@ mod tests {
         let auto_mp3 = resolve_save_dialog_choice(PathBuf::from("C:/Music/song.mp3"), 1);
         assert_eq!(auto_mp3.format, DownloadFormatPreference::Mp3);
 
-        let explicit_opus = resolve_save_dialog_choice(PathBuf::from("C:/Music/song"), 4);
-        assert_eq!(explicit_opus.format, DownloadFormatPreference::Opus);
+        // Explicit typed `.mp3` overrides a stale M4A filter dropdown index.
+        let typed_mp3_over_m4a = resolve_save_dialog_choice(PathBuf::from("C:/Music/song.mp3"), 3);
+        assert_eq!(typed_mp3_over_m4a.format, DownloadFormatPreference::Mp3);
+
+        let explicit_wav = resolve_save_dialog_choice(PathBuf::from("C:/Music/song"), 4);
+        assert_eq!(explicit_wav.format, DownloadFormatPreference::Wav);
 
         let explicit_m4a = resolve_save_dialog_choice(PathBuf::from("C:/Music/song.m4a"), 3);
         assert_eq!(explicit_m4a.format, DownloadFormatPreference::M4a);
+
+        // Dots inside song title do not interfere with selected filter format.
+        let dotted_title = resolve_save_dialog_choice(PathBuf::from("C:/Music/Mr. Brightside"), 2);
+        assert_eq!(dotted_title.format, DownloadFormatPreference::Mp3);
 
         let pure_auto = resolve_save_dialog_choice(PathBuf::from("C:/Music/song"), 1);
         assert_eq!(pure_auto.format, DownloadFormatPreference::Auto);
