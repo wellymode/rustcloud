@@ -2,7 +2,7 @@
 
 **Ultra-lightweight native Windows SoundCloud player written in pure Rust** — zero Electron, zero WebView2, `0.0%` idle CPU, background-only translucency, Russian & English localization, synced lyrics, 10-band equalizer, and native SoundCloud Home shelves.
 
-[Download Latest Release (v1.1.1)](https://github.com/wellymode/rustcloud/releases/latest) · [How to Get `oauth_token`](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#-русское-описание)
+[Download Latest Release (v1.1.2)](https://github.com/wellymode/rustcloud/releases/latest) · [How to Get `oauth_token`](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#-русское-описание)
 
 ---
 
@@ -22,7 +22,7 @@
 
 Download from [**GitHub Releases**](https://github.com/wellymode/rustcloud/releases/latest):
 
-1. **Installer (recommended):** Run `RustCloud-Setup-1.1.1.exe`.
+1. **Installer (recommended):** Run `RustCloud-Setup-1.1.2.exe`.
    - Installs per-user into `%LOCALAPPDATA%\Programs\RustCloud` (no admin rights / UAC prompt required).
    - Creates Start Menu / Desktop shortcuts and registers a clean uninstaller in Windows **Apps & Features**.
 2. **Portable:** Download standalone `rustcloud.exe`.
@@ -51,7 +51,7 @@ cargo check --all-targets
 # Build optimized release binary (~7.5 MB)
 cargo build --release
 
-# Build standalone native Windows installer (outputs dist/RustCloud-Setup-1.1.1.exe)
+# Build standalone native Windows installer (outputs dist/RustCloud-Setup-1.1.2.exe)
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 
 Скачайте нужный вариант со страницы [**Releases**](https://github.com/wellymode/rustcloud/releases/latest):
 
-1. **Установщик (рекомендуется):** запустите `RustCloud-Setup-1.1.1.exe`.
+1. **Установщик (рекомендуется):** запустите `RustCloud-Setup-1.1.2.exe`.
    - Устанавливается в `%LOCALAPPDATA%\Programs\RustCloud` **без прав администратора (UAC)**.
    - Создаёт ярлыки в меню «Пуск» / на Рабочем столе и регистрирует чистое удаление в *Параметры Windows → Установленные приложения*.
 2. **Портативная версия:** скачайте `rustcloud.exe` и запустите напрямую.
@@ -102,7 +102,7 @@ cargo check --all-targets
 # Релизный бинарник (target\release\rustcloud.exe)
 cargo build --release
 
-# Сборка установщика (dist\RustCloud-Setup-1.1.1.exe)
+# Сборка установщика (dist\RustCloud-Setup-1.1.2.exe)
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
