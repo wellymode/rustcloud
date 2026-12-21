@@ -50,11 +50,9 @@ pub enum DownloadFormatPreference {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub oauth_token: Option<String>,
     pub oauth_session_id: Option<String>,
     pub oauth_api_host: Option<String>,
     pub custom_oauth_api_host: Option<String>,
-    pub web_discover_token: Option<String>,
     pub client_id: Option<String>,
     pub volume: f32,
     pub prefer_hq: bool,
@@ -89,11 +87,9 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            oauth_token: None,
             oauth_session_id: None,
             oauth_api_host: None,
             custom_oauth_api_host: None,
-            web_discover_token: None,
             client_id: None,
             volume: DEFAULT_VOLUME,
             prefer_hq: true,
@@ -113,138 +109,6 @@ impl Default for AppConfig {
             download_format: DownloadFormatPreference::Auto,
         }
     }
-}
-
-/// Extracts a SoundCloud `oauth_token` out of raw tokens (any format: `2-...`, `1-...`,
-/// JWT, Base64, opaque), `Authorization: OAuth`/`Bearer` headers, `Cookie:` headers,
-/// Netscape `cookies.txt`, Cookie-Editor JSON, or DevTools `Copy as cURL` snippets.
-pub fn extract_smart_token(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // 1. Cookie-Editor JSON array or object (e.g. `[{"name":"oauth_token","value":"..."}]`
-    //    or `{"oauth_token":"..."}`).
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(arr) = json.as_array() {
-                for item in arr {
-                    if item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("oauth_token"))
-                    {
-                        if let Some(val) = item.get("value").and_then(|v| v.as_str()) {
-                            if let Some(tok) = normalize_oauth_token(val) {
-                                return Some(tok);
-                            }
-                        }
-                    }
-                }
-            } else if let Some(obj) = json.as_object() {
-                for key in ["oauth_token", "access_token", "token"] {
-                    if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-                        if let Some(tok) = normalize_oauth_token(val) {
-                            return Some(tok);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. `Authorization: OAuth <token>` / `Authorization: Bearer <token>` (e.g. Copy as cURL).
-    let lower = trimmed.to_ascii_lowercase();
-    for needle in ["authorization: oauth ", "authorization: bearer "] {
-        if let Some(pos) = lower.find(needle) {
-            let rest = trimmed[pos + needle.len()..].trim_start();
-            let val: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ';' | ',' | '\\'))
-                .collect();
-            if let Some(tok) = normalize_oauth_token(&val) {
-                return Some(tok);
-            }
-        }
-    }
-
-    // 3. Key-value cookie / JSON / Netscape `cookies.txt` forms (`oauth_token=...`, `oauth_token\t...`).
-    for key in ["oauth_token=", "oauth_token\":", "access_token\":", "oauth_token\t"] {
-        if let Some(pos) = trimmed.find(key) {
-            let rest = trimmed[pos + key.len()..]
-                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ':' | '='));
-            let val: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '"' | '\'' | ',' | '}'))
-                .collect();
-            if let Some(tok) = normalize_oauth_token(&val) {
-                return Some(tok);
-            }
-        }
-    }
-
-    // 4. Direct raw token (accepts any valid SoundCloud token format: `2-...`, `1-...`, JWT, Base64, etc.).
-    if let Some(tok) = normalize_oauth_token(trimmed) {
-        return Some(tok);
-    }
-
-    // 5. Fallback scan inside arbitrary pasted blobs for classic `2-...` or `1-...` tokens.
-    let bytes = trimmed.as_bytes();
-    for prefix in ["2-", "1-"] {
-        for (idx, _) in trimmed.match_indices(prefix) {
-            if idx > 0 {
-                let prev = bytes[idx - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'-' || prev == b'_' {
-                    continue;
-                }
-            }
-            let cand: String = trimmed[idx..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .collect();
-            let parts: Vec<&str> = cand.split('-').collect();
-            if parts.len() >= 4
-                && (parts[0] == "2" || parts[0] == "1")
-                && parts[1].chars().all(|c| c.is_ascii_digit())
-                && parts[2].chars().all(|c| c.is_ascii_digit())
-                && parts[3].len() >= 6
-            {
-                return Some(cand);
-            }
-        }
-    }
-
-    None
-}
-
-pub fn normalize_oauth_token(raw: &str) -> Option<String> {
-    let mut cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
-    for prefix in ["OAuth", "oauth", "Bearer", "bearer"] {
-        if let Some(rest) = cleaned.strip_prefix(prefix) {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                cleaned = rest.trim();
-                break;
-            }
-        }
-    }
-    let cleaned = cleaned.trim_matches('"').trim_matches('\'').trim();
-    if cleaned.len() < 8 || cleaned.len() > 4096 {
-        return None;
-    }
-    if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-        return None;
-    }
-    // Accept any printable ASCII non-whitespace token character (covers `2-...`, `1-...`,
-    // JWTs, Base64 `+/=`, colon-separated, and URL-encoded tokens), while rejecting
-    // spaces, newlines, non-ASCII/Cyrillic text, and cookie/JSON delimiters.
-    if !cleaned
-        .bytes()
-        .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\''))
-    {
-        return None;
-    }
-    Some(cleaned.to_string())
 }
 
 pub fn normalize_session_id(raw: &str) -> Option<String> {
@@ -361,19 +225,9 @@ impl AppConfig {
         let mut cfg: Self =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
         let mut needs_dpapi_migration = false;
-        cfg.oauth_token = unprotect_optional_secret(
-            cfg.oauth_token.take(),
-            normalize_oauth_token,
-            &mut needs_dpapi_migration,
-        );
         cfg.oauth_session_id = unprotect_optional_secret(
             cfg.oauth_session_id.take(),
             normalize_session_id,
-            &mut needs_dpapi_migration,
-        );
-        cfg.web_discover_token = unprotect_optional_secret(
-            cfg.web_discover_token.take(),
-            normalize_oauth_token,
             &mut needs_dpapi_migration,
         );
         cfg.oauth_api_host = cfg
@@ -415,9 +269,7 @@ impl AppConfig {
             }
         }
         let mut persisted = self.clone();
-        protect_optional_secret(&mut persisted.oauth_token)?;
         protect_optional_secret(&mut persisted.oauth_session_id)?;
-        protect_optional_secret(&mut persisted.web_discover_token)?;
 
         let json = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -472,55 +324,6 @@ mod tests {
         assert_eq!(loaded.eq_gains[0], crate::audio::eq::MAX_DB);
         assert_eq!(loaded.eq_gains[1], -crate::audio::eq::MAX_DB);
         assert!((loaded.eq_gains[2] - 3.5).abs() < 1e-4);
-    }
-
-    #[test]
-    fn extract_smart_token_parses_netscape_cookies_txt_and_cookie_editor_json() {
-        let netscape = "# Netscape HTTP Cookie File\n.soundcloud.com\tTRUE\t/\tTRUE\t1893456000\toauth_token\t2-298612-102030-NetscapeCookie77\n";
-        assert_eq!(
-            extract_smart_token(netscape).as_deref(),
-            Some("2-298612-102030-NetscapeCookie77")
-        );
-
-        let json_export = r#"[{"domain":".soundcloud.com","name":"oauth_token","value":"2-298612-102030-JsonExport88"}]"#;
-        assert_eq!(
-            extract_smart_token(json_export).as_deref(),
-            Some("2-298612-102030-JsonExport88")
-        );
-
-        // Non-`2-` formats: JWT, Base64 with `+/=`, colon-separated, `1-...`, long tokens (>256), and cURL headers.
-        let jwt = format!("eyJhbGciOiJSUzI1NiJ9.{}.sig+/_=", "a".repeat(300));
-        assert_eq!(extract_smart_token(&jwt).as_deref(), Some(jwt.as_str()));
-
-        let colon_tok = "sc:v2:abc123+xyz/987==";
-        assert_eq!(
-            extract_smart_token(colon_tok).as_deref(),
-            Some(colon_tok)
-        );
-
-        let curl_non2 = "curl 'https://api-v2.soundcloud.com/me' -H 'authorization: OAuth 1-998877-554433-ModernToken==+'";
-        assert_eq!(
-            extract_smart_token(curl_non2).as_deref(),
-            Some("1-998877-554433-ModernToken==+")
-        );
-
-        let json_non2 = r#"[{"domain":".soundcloud.com","name":"oauth_token","value":"opaque:token/with+base64=="}]"#;
-        assert_eq!(
-            extract_smart_token(json_non2).as_deref(),
-            Some("opaque:token/with+base64==")
-        );
-
-        // Reject arbitrary non-token clipboard text (sentences, Cyrillic, URLs, short strings).
-        assert_eq!(
-            extract_smart_token("я ввел токен, он рабочий, но вылетает еррор якобы"),
-            None
-        );
-        assert_eq!(extract_smart_token("https://soundcloud.com/discover"), None);
-        assert_eq!(extract_smart_token("short"), None);
-        assert_eq!(
-            normalize_oauth_token("OAuth 2-298612-102030-ValidToken99").as_deref(),
-            Some("2-298612-102030-ValidToken99")
-        );
     }
 
     #[test]

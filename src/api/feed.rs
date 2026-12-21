@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use crate::api::catalog::{map_raw_track, normalize_nfc, RawTrackDto, RawUserDto};
-use crate::api::{SoundCloudClient, SC_API_V2};
+use crate::api::SoundCloudClient;
 use crate::models::{FeedItem, FeedPage, Track};
 
 pub const FEED_PAGE_SIZE: usize = 30;
@@ -26,13 +26,6 @@ struct GatewayFeedPageResponse {
     page: usize,
     #[serde(default)]
     has_more: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct DirectStreamPageResponse {
-    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
-    collection: Vec<serde_json::Value>,
-    next_href: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,32 +211,14 @@ pub fn append_dedup_capped(
 }
 
 impl SoundCloudClient {
-    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts).
-    /// Supports both direct `oauth_token` (`api-v2/stream`) and OAuth 2.1 gateway
-    /// (`/me/feed/tracks` with automatic fallback to `/me/followings/tracks`).
+    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts)
+    /// via the OAuth 2.1 gateway (`/me/feed/tracks` with automatic fallback to `/me/followings/tracks`).
     /// Strictly on-demand; never invoked from a background timer.
     pub async fn fetch_following_feed(&self, next_href: Option<&str>) -> Result<FeedPage, String> {
-        let has_direct = self.has_direct_token().await;
-        if !has_direct && self.has_oauth_session().await {
-            return self.fetch_following_feed_gateway(next_href).await;
-        }
-        if !has_direct {
+        if !self.has_oauth_session().await {
             return Err("Sign in to view your Following feed".to_string());
         }
-
-        let url = match next_href {
-            Some(href) => href.to_string(),
-            None => format!(
-                "{SC_API_V2}/stream?limit={FEED_PAGE_SIZE}&linked_partitioning=1&access=playable,preview,blocked"
-            ),
-        };
-        let resp: DirectStreamPageResponse = self.api_request_json(Method::GET, &url).await?;
-        let mut items = parse_feed_entries(resp.collection);
-        self.hydrate_feed_tracks(&mut items).await;
-        Ok(FeedPage {
-            items,
-            next_href: resp.next_href,
-        })
+        self.fetch_following_feed_gateway(next_href).await
     }
 
     async fn fetch_following_feed_gateway(

@@ -67,35 +67,6 @@ struct TrackLikesResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct TrackLikeIdsResponse {
-    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
-    collection: Vec<u64>,
-    next_href: Option<String>,
-}
-
-pub const MAX_LIKED_TRACK_IDS: usize = 20_000;
-
-fn parse_liked_ids_page(
-    out: &mut HashSet<u64>,
-    resp: TrackLikeIdsResponse,
-    cap: usize,
-) -> Option<String> {
-    for id in resp.collection {
-        if out.len() >= cap {
-            return None;
-        }
-        if id > 0 {
-            out.insert(id);
-        }
-    }
-    if out.len() >= cap {
-        None
-    } else {
-        resp.next_href.filter(|h| !h.trim().is_empty())
-    }
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct RawPlaylistDto {
     #[serde(default)]
     pub id: u64,
@@ -398,7 +369,7 @@ impl SoundCloudClient {
         }
 
         let mut hydrated_map: HashMap<u64, Track> = HashMap::with_capacity(ids.len());
-        let use_gateway = !self.has_direct_token().await && self.has_oauth_session().await;
+        let use_gateway = self.has_oauth_session().await;
         for chunk in ids.chunks(50) {
             let ids_csv = chunk
                 .iter()
@@ -472,7 +443,7 @@ impl SoundCloudClient {
         user_id: u64,
         next_href: Option<&str>,
     ) -> Result<(Vec<Track>, Option<String>), String> {
-        if !self.has_direct_token().await && self.has_oauth_session().await {
+        if self.has_oauth_session().await {
             let page = next_href
                 .and_then(|h| h.strip_prefix("gw_likes_page:"))
                 .and_then(|s| s.parse::<usize>().ok())
@@ -508,73 +479,47 @@ impl SoundCloudClient {
     }
 
     pub async fn fetch_liked_track_ids(&self) -> Result<HashSet<u64>, String> {
-        if !self.has_direct_token().await {
-            return Ok(HashSet::new());
-        }
-        let mut ids = HashSet::new();
-        let mut next_url = Some(format!(
-            "{SC_API_V2}/me/track_likes/ids?limit=5000&linked_partitioning=1"
-        ));
-        let mut pages = 0usize;
-        while let Some(url) = next_url {
-            if pages >= 6 || ids.len() >= MAX_LIKED_TRACK_IDS {
-                break;
-            }
-            let resp: TrackLikeIdsResponse = self.api_request_json(Method::GET, &url).await?;
-            next_url = parse_liked_ids_page(&mut ids, resp, MAX_LIKED_TRACK_IDS);
-            pages += 1;
-        }
-        Ok(ids)
+        // OAuth 2.1 gateway populates liked track IDs from `/me/likes/tracks` pages.
+        Ok(HashSet::new())
     }
 
     pub async fn set_track_liked(
         &self,
-        user_id: u64,
+        _user_id: u64,
         track_id: u64,
         liked: bool,
     ) -> Result<(), String> {
-        if self.has_direct_token().await {
-            let url = format!("{SC_API_V2}/users/{user_id}/track_likes/{track_id}");
-            let method = if liked { Method::PUT } else { Method::DELETE };
-            return self.api_send_empty(method, &url).await;
+        if !self.has_oauth_session().await {
+            return Err("Sign in to like tracks".to_string());
         }
-        if self.has_oauth_session().await {
-            let path = format!("/likes/tracks/soundcloud%3Atracks%3A{track_id}");
-            let method = if liked { Method::POST } else { Method::DELETE };
-            return self.gateway_send_empty(method, &path).await;
-        }
-        Err("Sign in to like tracks".to_string())
+        let path = format!("/likes/tracks/soundcloud%3Atracks%3A{track_id}");
+        let method = if liked { Method::POST } else { Method::DELETE };
+        self.gateway_send_empty(method, &path).await
     }
 
-    /// Likes or unlikes another user's SoundCloud playlist/album so it syncs natively into
-    /// `/users/{user_id}/playlists/liked_and_owned` without cloning via `POST /playlists`.
+    /// Likes or unlikes another user's SoundCloud playlist/album via OAuth gateway (if supported).
     pub async fn set_playlist_liked(
         &self,
-        user_id: u64,
+        _user_id: u64,
         playlist_id: u64,
         liked: bool,
     ) -> Result<(), String> {
-        if self.has_direct_token().await {
-            let url = format!("{SC_API_V2}/users/{user_id}/playlist_likes/{playlist_id}");
-            let method = if liked { Method::PUT } else { Method::DELETE };
-            return self.api_send_empty(method, &url).await;
+        if !self.has_oauth_session().await {
+            return Err("Sign in to save playlists".to_string());
         }
-        if self.has_oauth_session().await {
-            let path = format!("/likes/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
-            let method = if liked { Method::POST } else { Method::DELETE };
-            return self.gateway_send_empty(method, &path).await.map_err(|e| {
-                if e.contains("404") {
-                    "Saving playlists via this OAuth gateway is not supported; use direct cookie mode to save third-party playlists".to_string()
-                } else {
-                    e
-                }
-            });
-        }
-        Err("Sign in to save playlists".to_string())
+        let path = format!("/likes/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
+        let method = if liked { Method::POST } else { Method::DELETE };
+        self.gateway_send_empty(method, &path).await.map_err(|e| {
+            if e.contains("404") {
+                "Saving playlists is not supported by this OAuth gateway".to_string()
+            } else {
+                e
+            }
+        })
     }
 
     pub async fn fetch_playlists(&self, user_id: u64) -> Result<Vec<Playlist>, String> {
-        if !self.has_direct_token().await && self.has_oauth_session().await {
+        if self.has_oauth_session().await {
             let (own, liked) = tokio::join!(
                 self.gateway_request_json::<GatewayPagedPlaylistsResponse>(
                     Method::GET,
@@ -667,7 +612,7 @@ impl SoundCloudClient {
         );
         let raw: RawPlaylistDto = match self.api_request_json::<RawPlaylistDto>(Method::GET, &url).await {
             Ok(r) => r,
-            Err(first_err) if !self.has_direct_token().await && self.has_oauth_session().await => {
+            Err(first_err) if self.has_oauth_session().await => {
                 let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
                 let id_path = format!("/playlists/{playlist_id}");
                 match self
@@ -728,13 +673,13 @@ impl SoundCloudClient {
 
     fn format_gateway_playlist_write_err(err: String) -> String {
         if err.contains("404") {
-            "Editing SoundCloud playlists is not supported by this OAuth gateway (use direct cookie sign-in for playlist editing)".to_string()
+            "Editing SoundCloud playlists is not supported by this OAuth gateway".to_string()
         } else {
             err
         }
     }
 
-    /// Creates a cloud SoundCloud playlist via direct `api-v2` or OAuth gateway (if supported).
+    /// Creates a cloud SoundCloud playlist via the active OAuth gateway (if supported).
     pub async fn create_soundcloud_playlist(
         &self,
         title: &str,
@@ -745,91 +690,61 @@ impl SoundCloudClient {
         if clean_title.is_empty() {
             return Err("Playlist name cannot be empty".to_string());
         }
+        if !self.has_oauth_session().await {
+            return Err("Sign in to create SoundCloud playlists".to_string());
+        }
         let sharing = if sharing == "public" { "public" } else { "private" };
-        if self.has_direct_token().await {
-            let body = serde_json::json!({
-                "playlist": {
-                    "title": clean_title,
-                    "sharing": sharing,
-                    "tracks": track_ids,
-                }
-            });
-            let url = format!("{SC_API_V2}/playlists");
-            let raw: RawPlaylistDto = self
-                .api_request_json_with_body(Method::POST, &url, &body)
-                .await?;
-            return map_playlists_from_dtos(vec![(raw, false)])
-                .into_iter()
-                .next()
-                .ok_or_else(|| "SoundCloud returned an empty playlist response".to_string());
-        }
-        if self.has_oauth_session().await {
-            let track_urns: Vec<serde_json::Value> = track_ids
-                .iter()
-                .map(|id| serde_json::json!({ "urn": format!("soundcloud:tracks:{id}") }))
-                .collect();
-            let body = serde_json::json!({
-                "playlist": {
-                    "title": clean_title,
-                    "sharing": sharing,
-                    "tracks": track_urns,
-                }
-            });
-            let resp: SinglePlaylistResponse = self
-                .gateway_request_json(Method::POST, "/playlists", Some(body))
-                .await
-                .map_err(Self::format_gateway_playlist_write_err)?;
-            return map_playlists_from_dtos(vec![(resp.into_raw(), false)])
-                .into_iter()
-                .next()
-                .ok_or_else(|| "SoundCloud returned an empty playlist response".to_string());
-        }
-        Err("Sign in to create SoundCloud playlists".to_string())
+        let track_urns: Vec<serde_json::Value> = track_ids
+            .iter()
+            .map(|id| serde_json::json!({ "urn": format!("soundcloud:tracks:{id}") }))
+            .collect();
+        let body = serde_json::json!({
+            "playlist": {
+                "title": clean_title,
+                "sharing": sharing,
+                "tracks": track_urns,
+            }
+        });
+        let resp: SinglePlaylistResponse = self
+            .gateway_request_json(Method::POST, "/playlists", Some(body))
+            .await
+            .map_err(Self::format_gateway_playlist_write_err)?;
+        map_playlists_from_dtos(vec![(resp.into_raw(), false)])
+            .into_iter()
+            .next()
+            .ok_or_else(|| "SoundCloud returned an empty playlist response".to_string())
     }
 
-    /// Replaces the track list of an owned cloud SoundCloud playlist.
+    /// Replaces the track list of an owned cloud SoundCloud playlist via OAuth gateway.
     pub async fn update_soundcloud_playlist_tracks(
         &self,
         playlist_id: u64,
         track_ids: &[u64],
     ) -> Result<(), String> {
-        if self.has_direct_token().await {
-            let body = serde_json::json!({
-                "playlist": {
-                    "tracks": track_ids,
-                }
-            });
-            let url = format!("{SC_API_V2}/playlists/{playlist_id}");
-            let _: serde_json::Value = self
-                .api_request_json_with_body(Method::PUT, &url, &body)
-                .await?;
+        if !self.has_oauth_session().await {
+            return Err("Sign in to edit SoundCloud playlists".to_string());
+        }
+        let track_urns: Vec<serde_json::Value> = track_ids
+            .iter()
+            .map(|id| serde_json::json!({ "urn": format!("soundcloud:tracks:{id}") }))
+            .collect();
+        let body = serde_json::json!({ "playlist": { "tracks": track_urns } });
+        let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
+        if self
+            .gateway_request_json::<serde_json::Value>(Method::PUT, &urn_path, Some(body.clone()))
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
-        if self.has_oauth_session().await {
-            let track_urns: Vec<serde_json::Value> = track_ids
-                .iter()
-                .map(|id| serde_json::json!({ "urn": format!("soundcloud:tracks:{id}") }))
-                .collect();
-            let body = serde_json::json!({ "playlist": { "tracks": track_urns } });
-            let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
-            if self
-                .gateway_request_json::<serde_json::Value>(Method::PUT, &urn_path, Some(body.clone()))
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
-            let id_path = format!("/playlists/{playlist_id}");
-            return self
-                .gateway_request_json::<serde_json::Value>(Method::PUT, &id_path, Some(body))
-                .await
-                .map(|_| ())
-                .map_err(Self::format_gateway_playlist_write_err);
-        }
-        Err("Sign in to edit SoundCloud playlists".to_string())
+        let id_path = format!("/playlists/{playlist_id}");
+        self.gateway_request_json::<serde_json::Value>(Method::PUT, &id_path, Some(body))
+            .await
+            .map(|_| ())
+            .map_err(Self::format_gateway_playlist_write_err)
     }
 
-    /// Renames an owned cloud SoundCloud playlist.
+    /// Renames an owned cloud SoundCloud playlist via OAuth gateway.
     pub async fn rename_soundcloud_playlist(
         &self,
         playlist_id: u64,
@@ -839,55 +754,42 @@ impl SoundCloudClient {
         if clean.is_empty() {
             return Err("Playlist name cannot be empty".to_string());
         }
+        if !self.has_oauth_session().await {
+            return Err("Sign in to rename SoundCloud playlists".to_string());
+        }
         let body = serde_json::json!({
             "playlist": {
                 "title": clean,
             }
         });
-        if self.has_direct_token().await {
-            let url = format!("{SC_API_V2}/playlists/{playlist_id}");
-            let _: serde_json::Value = self
-                .api_request_json_with_body(Method::PUT, &url, &body)
-                .await?;
+        let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
+        if self
+            .gateway_request_json::<serde_json::Value>(Method::PUT, &urn_path, Some(body.clone()))
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
-        if self.has_oauth_session().await {
-            let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
-            if self
-                .gateway_request_json::<serde_json::Value>(Method::PUT, &urn_path, Some(body.clone()))
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
-            let id_path = format!("/playlists/{playlist_id}");
-            return self
-                .gateway_request_json::<serde_json::Value>(Method::PUT, &id_path, Some(body))
-                .await
-                .map(|_| ())
-                .map_err(Self::format_gateway_playlist_write_err);
-        }
-        Err("Sign in to rename SoundCloud playlists".to_string())
+        let id_path = format!("/playlists/{playlist_id}");
+        self.gateway_request_json::<serde_json::Value>(Method::PUT, &id_path, Some(body))
+            .await
+            .map(|_| ())
+            .map_err(Self::format_gateway_playlist_write_err)
     }
 
-    /// Deletes an owned cloud SoundCloud playlist.
+    /// Deletes an owned cloud SoundCloud playlist via OAuth gateway.
     pub async fn delete_soundcloud_playlist(&self, playlist_id: u64) -> Result<(), String> {
-        if self.has_direct_token().await {
-            let url = format!("{SC_API_V2}/playlists/{playlist_id}");
-            return self.api_send_empty(Method::DELETE, &url).await;
+        if !self.has_oauth_session().await {
+            return Err("Sign in to delete SoundCloud playlists".to_string());
         }
-        if self.has_oauth_session().await {
-            let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
-            if self.gateway_send_empty(Method::DELETE, &urn_path).await.is_ok() {
-                return Ok(());
-            }
-            let id_path = format!("/playlists/{playlist_id}");
-            return self
-                .gateway_send_empty(Method::DELETE, &id_path)
-                .await
-                .map_err(Self::format_gateway_playlist_write_err);
+        let urn_path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
+        if self.gateway_send_empty(Method::DELETE, &urn_path).await.is_ok() {
+            return Ok(());
         }
-        Err("Sign in to delete SoundCloud playlists".to_string())
+        let id_path = format!("/playlists/{playlist_id}");
+        self.gateway_send_empty(Method::DELETE, &id_path)
+            .await
+            .map_err(Self::format_gateway_playlist_write_err)
     }
 
     /// Safely toggles a track inside an owned cloud playlist by hydrating the full tracklist
@@ -965,28 +867,6 @@ mod tests {
 
         assert!(map_raw_track(preview_dto, false).unwrap().is_go_plus);
         assert!(map_raw_track(blocked_dto, false).unwrap().is_go_plus);
-    }
-
-    #[test]
-    fn parse_liked_ids_page_dedups_and_enforces_cap() {
-        let mut out = HashSet::new();
-        let p1: TrackLikeIdsResponse = serde_json::from_str(
-            r#"{"collection": [10, 20, 0, 20], "next_href": "https://api-v2.soundcloud.com/me/track_likes/ids?offset=1"}"#,
-        )
-        .unwrap();
-        let next = parse_liked_ids_page(&mut out, p1, 3);
-        assert!(next.is_some());
-        assert_eq!(out.len(), 2);
-        assert!(out.contains(&10) && out.contains(&20));
-
-        let p2: TrackLikeIdsResponse = serde_json::from_str(
-            r#"{"collection": [30, 40], "next_href": "https://api-v2.soundcloud.com/me/track_likes/ids?offset=2"}"#,
-        )
-        .unwrap();
-        let next2 = parse_liked_ids_page(&mut out, p2, 3);
-        assert!(next2.is_none());
-        assert_eq!(out.len(), 3);
-        assert!(out.contains(&30));
     }
 
     #[test]

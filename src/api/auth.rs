@@ -1,7 +1,7 @@
-use reqwest::{Client, Method, StatusCode};
+use reqwest::Client;
 
 use crate::api::catalog::normalize_nfc;
-use crate::api::{SoundCloudClient, SC_API_V2, SC_BASE_URL};
+use crate::api::{SoundCloudClient, SC_BASE_URL};
 use crate::models::User;
 
 fn detect_go_plus_product(prod_id: &str, prod_name: &str) -> (bool, Option<String>) {
@@ -79,8 +79,6 @@ fn consume_literal<'a>(s: &'a str, lit: &str) -> Option<&'a str> {
 #[derive(Debug, Clone)]
 pub(crate) struct ClientBootstrap {
     pub client_id: String,
-    pub app_version: Option<String>,
-    pub anonymous_id: Option<String>,
 }
 
 /// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
@@ -101,52 +99,6 @@ pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
             if let Some(end) = s.find('"') {
                 if end > 0 {
                     return Some(s[..end].to_string());
-                }
-            }
-        }
-        rest = after;
-    }
-    None
-}
-
-/// Pulls SoundCloud's `window.__sc_version` numeric build identifier from homepage HTML.
-pub fn extract_app_version_from_html(html: &str) -> Option<String> {
-    let mut rest = html;
-    while let Some(idx) = rest.find("__sc_version") {
-        let after = &rest[idx + "__sc_version".len()..];
-        if let Some(after_eq) = consume_literal(after, "=") {
-            let trimmed = skip_ws(after_eq);
-            if let Some(inner) = trimmed.strip_prefix('"').or_else(|| trimmed.strip_prefix('\'')) {
-                let q = trimmed.as_bytes()[0] as char;
-                if let Some(end) = inner.find(q) {
-                    let cand = inner[..end].trim().trim_end_matches('!');
-                    if !cand.is_empty() && cand.bytes().all(|b| b.is_ascii_digit()) {
-                        return Some(cand.to_string());
-                    }
-                }
-            }
-        }
-        rest = after;
-    }
-    None
-}
-
-/// Pulls SoundCloud's `anonymousId` string (`NNNNNN-NNNNNN-NNNNNN-NNNNNN`) from hydration HTML.
-pub fn extract_anonymous_id_from_hydration(html: &str) -> Option<String> {
-    let mut rest = html;
-    while let Some(idx) = rest.find("\"hydratable\"") {
-        let after = &rest[idx + "\"hydratable\"".len()..];
-        if let Some(s) = consume_literal(after, ":")
-            .and_then(|s| consume_literal(s, "\"anonymousId\""))
-            .and_then(|s| consume_literal(s, ","))
-            .and_then(|s| consume_literal(s, "\"data\""))
-            .and_then(|s| consume_literal(s, ":"))
-            .and_then(|s| consume_literal(s, "\""))
-        {
-            if let Some(end) = s.find('"') {
-                let cand = s[..end].trim();
-                if !cand.is_empty() && cand != "undefined" {
-                    return Some(cand.to_string());
                 }
             }
         }
@@ -212,15 +164,8 @@ pub(crate) async fn scrape_client_bootstrap(client: &Client) -> Result<ClientBoo
         .await
         .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
 
-    let app_version = extract_app_version_from_html(&html);
-    let anonymous_id = extract_anonymous_id_from_hydration(&html);
-
     if let Some(cid) = extract_client_id_from_hydration(&html) {
-        return Ok(ClientBootstrap {
-            client_id: cid,
-            app_version,
-            anonymous_id,
-        });
+        return Ok(ClientBootstrap { client_id: cid });
     }
 
     // Fallback to scanning the last few JS asset bundles (where SoundCloud keeps config).
@@ -233,11 +178,7 @@ pub(crate) async fn scrape_client_bootstrap(client: &Client) -> Result<ClientBoo
             continue;
         };
         if let Some(cid) = extract_client_id_from_js(&js) {
-            return Ok(ClientBootstrap {
-                client_id: cid,
-                app_version,
-                anonymous_id,
-            });
+            return Ok(ClientBootstrap { client_id: cid });
         }
     }
 
@@ -321,115 +262,28 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
 }
 
 impl SoundCloudClient {
-    /// Verifies either the direct `oauth_token` (`api-v2`) or the OAuth 2.1 gateway `session_id`
+    /// Verifies the stored OAuth 2.1 gateway `session_id` against `/me`
     /// and returns the authenticated user profile.
-    pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
-        if let Some(tok) = self.oauth_token_value().await {
-            return self.verify_candidate_token(&tok).await;
-        }
-
-        if let Some(sid) = self.current_oauth_session_id().await {
-            let mut last_err = "OAuth session expired".to_string();
-            for host in self.active_oauth_hosts().await {
-                match crate::api::oauth_login::fetch_gateway_me(&self.http, &host, &sid).await {
-                    Ok(user) => {
-                        self.set_user_id(Some(user.id)).await;
-                        self.set_analytics_id(user.analytics_id.clone()).await;
-                        return Ok(user);
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        if last_err.contains("401") {
-                            break;
-                        }
+    pub async fn verify_session_and_fetch_me(&self) -> Result<User, String> {
+        let Some(sid) = self.current_oauth_session_id().await else {
+            return Err("Missing OAuth session".to_string());
+        };
+        let mut last_err = "OAuth session expired".to_string();
+        for host in self.active_oauth_hosts().await {
+            match crate::api::oauth_login::fetch_gateway_me(&self.http, &host, &sid).await {
+                Ok(user) => {
+                    self.set_user_id(Some(user.id)).await;
+                    return Ok(user);
+                }
+                Err(e) => {
+                    last_err = e;
+                    if last_err.contains("401") {
+                        break;
                     }
                 }
             }
-            return Err(last_err);
         }
-
-        Err("Missing oauth_token or OAuth session".to_string())
-    }
-
-    /// Validates an optional secondary `web_discover_token` against `api-v2.soundcloud.com/me`
-    /// without altering the primary OAuth gateway session.
-    pub async fn verify_web_discover_token(&self, candidate: &str) -> Result<String, String> {
-        let clean = crate::config::normalize_oauth_token(candidate)
-            .ok_or_else(|| "Invalid oauth_token format".to_string())?;
-        let cid = self.get_or_fetch_client_id().await?;
-        let url = format!("{SC_API_V2}/me");
-        let val = match self
-            .send_json_with_cid_and_token::<serde_json::Value>(
-                Method::GET,
-                &url,
-                &cid,
-                Some(&clean),
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
-                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
-                    Ok(id) if id != cid => id,
-                    _ => return Err(first_err),
-                };
-                self.send_json_with_cid_and_token::<serde_json::Value>(
-                    Method::GET,
-                    &url,
-                    &new_cid,
-                    Some(&clean),
-                )
-                .await
-                .map_err(|(_, e)| e)?
-            }
-            Err((_, err)) => return Err(err),
-        };
-        let user = map_me_value(&val)?;
-        if let Some(aid) = user.analytics_id {
-            self.set_analytics_id(Some(aid)).await;
-        }
-        self.set_web_discover_token(Some(clean.clone())).await;
-        Ok(clean)
-    }
-
-    /// Verifies a candidate `oauth_token` against `api-v2.soundcloud.com/me` WITHOUT
-    /// overwriting the active client token unless SoundCloud accepts it.
-    pub async fn verify_candidate_token(&self, candidate: &str) -> Result<User, String> {
-        let clean = crate::config::normalize_oauth_token(candidate)
-            .ok_or_else(|| "Invalid oauth_token format".to_string())?;
-        let cid = self.get_or_fetch_client_id().await?;
-        let url = format!("{SC_API_V2}/me");
-        let val = match self
-            .send_json_with_cid_and_token::<serde_json::Value>(
-                Method::GET,
-                &url,
-                &cid,
-                Some(&clean),
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
-                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
-                    Ok(id) if id != cid => id,
-                    _ => return Err(first_err),
-                };
-                self.send_json_with_cid_and_token::<serde_json::Value>(
-                    Method::GET,
-                    &url,
-                    &new_cid,
-                    Some(&clean),
-                )
-                .await
-                .map_err(|(_, e)| e)?
-            }
-            Err((_, err)) => return Err(err),
-        };
-        let user = map_me_value(&val)?;
-        self.set_oauth_token(Some(clean)).await;
-        self.set_user_id(Some(user.id)).await;
-        self.set_analytics_id(user.analytics_id.clone()).await;
-        Ok(user)
+        Err(last_err)
     }
 }
 
@@ -443,14 +297,6 @@ mod tests {
         assert_eq!(
             extract_client_id_from_hydration(html).as_deref(),
             Some("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6")
-        );
-        assert_eq!(
-            extract_app_version_from_html(html).as_deref(),
-            Some("1797597402")
-        );
-        assert_eq!(
-            extract_anonymous_id_from_hydration(html).as_deref(),
-            Some("224827-239464-263414-567216")
         );
     }
 

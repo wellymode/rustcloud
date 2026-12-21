@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::api::catalog::{
     compact_artwork_url, map_raw_track, normalize_nfc, RawTrackDto, RawUserDto,
 };
-use crate::api::{SoundCloudClient, WebDiscoverRequestError, SC_API_V2};
+use crate::api::{SoundCloudClient, SC_API_V2};
 use crate::config::Language;
 use crate::i18n::tr;
 use crate::models::{
@@ -99,12 +99,6 @@ struct SelectionDto {
 
 #[derive(Debug, Deserialize)]
 struct SelectionItemsDto {
-    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
-    collection: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PlayHistoryContextsResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     collection: Vec<serde_json::Value>,
 }
@@ -617,68 +611,7 @@ fn parse_mixed_selections_shelves(
     }
 }
 
-/// Parses `GET /me/play-history/contexts` into the top "Get back to it" shelf.
-fn parse_play_history_contexts_shelf(
-    resp: PlayHistoryContextsResponse,
-    lang: Language,
-) -> Option<HomeShelf> {
-    let mut items = Vec::new();
-    let mut seen_items = HashSet::new();
-
-    for entry in resp.collection {
-        if items.len() >= MAX_ITEMS_PER_SHELF {
-            break;
-        }
-        let ctx_type = entry
-            .get("context_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let ctx_urn = entry
-            .get("context_urn")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        // Skip self-likes context (Likes already has a dedicated sidebar tab).
-        if ctx_type == "likes" || ctx_type == "track-likes" {
-            continue;
-        }
-
-        let parsed = if let Some(sp) = entry.get("system_playlist").filter(|v| v.is_object()) {
-            parse_generic_home_item(sp.clone(), ctx_urn.as_deref())
-        } else if let Some(pl) = entry.get("playlist").filter(|v| v.is_object()) {
-            parse_generic_home_item(pl.clone(), ctx_urn.as_deref())
-        } else if let Some(tr) = entry.get("track").filter(|v| v.is_object()) {
-            parse_generic_home_item(tr.clone(), ctx_urn.as_deref())
-        } else if let Some(usr) = entry.get("user").filter(|v| v.is_object()) {
-            map_home_artist(usr).map(|a| (HomeItem::Artist(a), false))
-        } else {
-            parse_generic_home_item(entry, ctx_urn.as_deref())
-        };
-
-        if let Some((item, _)) = parsed {
-            if seen_items.insert(home_item_dedup_key(&item)) {
-                items.push(item);
-            }
-        }
-    }
-
-    if items.is_empty() {
-        return None;
-    }
-
-    Some(HomeShelf {
-        id: "play-history:contexts".to_string(),
-        title: tr(lang, "Get back to it", "Вернуться к прослушиванию").to_string(),
-        description: None,
-        items,
-    })
-}
-
-/// Parses `GET /me/play-history/tracks` (or OAuth gateway `/discover/play-history`)
-/// into deduplicated recently played tracks.
+/// Parses `GET /discover/play-history` into deduplicated recently played tracks.
 fn parse_play_history_tracks(resp: PlayHistoryTracksResponse) -> Vec<Track> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1036,185 +969,57 @@ pub(crate) fn assemble_seeded_mix_tracks(
 }
 
 impl SoundCloudClient {
-    /// Fetches SoundCloud's Home shelves & cloud play history strictly on demand.
-    ///
-    /// Supports:
-    /// 1. Direct `oauth_token` (`api-v2/me/play-history/contexts`, `/mixed-selections`, `/me/play-history/tracks`)
-    /// 2. OAuth 2.1 Gateway (`session_id`, 90-day auto-refresh):
-    ///    - Optional `web_discover_token` ("Web Discover Boost") if configured (auto-clears on 401 without touching OAuth)
-    ///    - Gateway `/discover/selections` + `/discover/play-history`
-    ///    - Guaranteed 100% personal taste shelves from user's own history & likes if upstream returns only generic editorial shelves
+    /// Fetches SoundCloud's Home shelves & cloud play history strictly on demand via the
+    /// OAuth 2.1 gateway (`/discover/selections` + `/discover/play-history`), with guaranteed
+    /// 100% personal taste shelves from the user's own history & likes if upstream returns
+    /// only generic editorial shelves.
     pub async fn fetch_recommendations(
         &self,
         lang: Language,
         username: Option<&str>,
         liked_seed_tracks: &[Track],
     ) -> Result<RecommendationsData, String> {
-        let has_direct = self.has_direct_token().await;
-        let has_oauth = self.has_oauth_session().await;
-        if !has_direct && !has_oauth {
-            return Err("Sign in to load your SoundCloud recommendations".to_string());
+        if !self.has_oauth_session().await {
+            return Err("Sign in with SoundCloud OAuth 2.1 to load recommendations".to_string());
         }
 
         let locale = app_locale_for_language(lang);
-        let app_ver = self.current_app_version().await;
-        let contexts_url =
-            format!("{SC_API_V2}/me/play-history/contexts?limit=20&access=playable,preview,blocked");
-        let selections_url = format!(
-            "{SC_API_V2}/mixed-selections?limit=16&app_locale={locale}&app_version={app_ver}"
+        let gw_sel_path = format!("/discover/selections?limit=16&app_locale={locale}");
+        let gw_hist_path = "/discover/play-history?limit=50";
+
+        let (gw_sel_res, gw_hist_res) = tokio::join!(
+            self.gateway_request_json::<MixedSelectionsResponse>(Method::GET, &gw_sel_path, None),
+            self.gateway_request_json::<PlayHistoryTracksResponse>(Method::GET, gw_hist_path, None),
         );
-        let history_url =
-            format!("{SC_API_V2}/me/play-history/tracks?limit=50&access=playable,preview,blocked");
 
         let mut shelves: Vec<HomeShelf> = Vec::with_capacity(MAX_HOME_SHELVES);
-        let mut recent_tracks: Vec<Track> = Vec::new();
-        let mut web_discover_token_expired = false;
         let mut has_native_personalized = false;
         let mut editorial_fallback: Vec<HomeShelf> = Vec::new();
         let mut last_err: Option<String> = None;
 
-        if has_direct {
-            let (contexts_res, selections_res, history_res) = tokio::join!(
-                self.api_request_json::<PlayHistoryContextsResponse>(Method::GET, &contexts_url),
-                self.api_request_json::<MixedSelectionsResponse>(Method::GET, &selections_url),
-                self.api_request_json::<PlayHistoryTracksResponse>(Method::GET, &history_url),
-            );
-
-            if let Ok(ctx_resp) = contexts_res {
-                if let Some(history_shelf) = parse_play_history_contexts_shelf(ctx_resp, lang) {
-                    shelves.push(history_shelf);
+        match gw_sel_res {
+            Ok(sel_resp) => {
+                let parsed = parse_mixed_selections_shelves(sel_resp, MAX_HOME_SHELVES);
+                if !parsed.personalized.is_empty() {
+                    has_native_personalized = true;
+                    shelves.extend(parsed.personalized);
                 }
+                editorial_fallback = parsed.editorial;
             }
-
-            match selections_res {
-                Ok(sel_resp) => {
-                    let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
-                    let parsed = parse_mixed_selections_shelves(sel_resp, remaining);
-                    if !parsed.personalized.is_empty() {
-                        has_native_personalized = true;
-                        shelves.extend(parsed.personalized);
-                    }
-                    editorial_fallback = parsed.editorial;
-                }
-                Err(e) => last_err = Some(e),
-            }
-
-            if let Ok(h_resp) = history_res {
-                recent_tracks = parse_play_history_tracks(h_resp);
-            }
-        } else {
-            // OAuth 2.1 Gateway mode (90-day auto-refreshing session).
-            // Step 1: If optional Web Discover Boost token is paired, try SoundCloud Web endpoints first.
-            if self.has_web_discover_token().await {
-                let (contexts_res, selections_res, history_res) = tokio::join!(
-                    self.api_request_web_discover_json::<PlayHistoryContextsResponse>(&contexts_url),
-                    self.api_request_web_discover_json::<MixedSelectionsResponse>(&selections_url),
-                    self.api_request_web_discover_json::<PlayHistoryTracksResponse>(&history_url),
-                );
-
-                match contexts_res {
-                    Ok(ctx_resp) => {
-                        if let Some(history_shelf) =
-                            parse_play_history_contexts_shelf(ctx_resp, lang)
-                        {
-                            shelves.push(history_shelf);
-                        }
-                    }
-                    Err(WebDiscoverRequestError::Unauthorized) => {
-                        web_discover_token_expired = true;
-                    }
-                    Err(WebDiscoverRequestError::Other(_)) => {}
-                }
-
-                match selections_res {
-                    Ok(sel_resp) => {
-                        let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
-                        let parsed = parse_mixed_selections_shelves(sel_resp, remaining);
-                        if !parsed.personalized.is_empty() {
-                            has_native_personalized = true;
-                            shelves.extend(parsed.personalized);
-                        }
-                        editorial_fallback = parsed.editorial;
-                    }
-                    Err(WebDiscoverRequestError::Unauthorized) => {
-                        web_discover_token_expired = true;
-                    }
-                    Err(WebDiscoverRequestError::Other(e)) => last_err = Some(e),
-                }
-
-                match history_res {
-                    Ok(h_resp) => {
-                        recent_tracks = parse_play_history_tracks(h_resp);
-                    }
-                    Err(WebDiscoverRequestError::Unauthorized) => {
-                        web_discover_token_expired = true;
-                    }
-                    Err(WebDiscoverRequestError::Other(_)) => {}
-                }
-            }
-
-            // Step 2: Query OAuth Gateway's native `/discover/selections` & `/discover/play-history`
-            // (using the server-side auto-refreshed OAuth 2.1 token — zero cookies required).
-            if !has_native_personalized || recent_tracks.is_empty() {
-                let gw_sel_path = format!("/discover/selections?limit=16&app_locale={locale}");
-                let gw_hist_path = "/discover/play-history?limit=50";
-
-                let (gw_sel_res, gw_hist_res) = tokio::join!(
-                    async {
-                        if has_native_personalized {
-                            Err("already_loaded".to_string())
-                        } else {
-                            self.gateway_request_json::<MixedSelectionsResponse>(
-                                Method::GET,
-                                &gw_sel_path,
-                                None,
-                            )
-                            .await
-                        }
-                    },
-                    async {
-                        if !recent_tracks.is_empty() {
-                            Err("already_loaded".to_string())
-                        } else {
-                            self.gateway_request_json::<PlayHistoryTracksResponse>(
-                                Method::GET,
-                                gw_hist_path,
-                                None,
-                            )
-                            .await
-                        }
-                    },
-                );
-
-                if let Ok(sel_resp) = gw_sel_res {
-                    let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
-                    let parsed = parse_mixed_selections_shelves(sel_resp, remaining);
-                    if !parsed.personalized.is_empty() {
-                        has_native_personalized = true;
-                        shelves.extend(parsed.personalized);
-                    }
-                    if editorial_fallback.is_empty() {
-                        editorial_fallback = parsed.editorial;
-                    }
-                } else if let Err(e) = gw_sel_res {
-                    if e != "already_loaded" && last_err.is_none() {
-                        last_err = Some(e);
-                    }
-                }
-
-                if let Ok(h_resp) = gw_hist_res {
-                    recent_tracks = parse_play_history_tracks(h_resp);
-                }
-            }
+            Err(e) => last_err = Some(e),
         }
+
+        let mut recent_tracks = match gw_hist_res {
+            Ok(h_resp) => parse_play_history_tracks(h_resp),
+            Err(_) => Vec::new(),
+        };
 
         if !recent_tracks.is_empty() {
             self.hydrate_stub_or_preview_tracks(&mut recent_tracks).await;
         }
 
-        // Step 3: Guaranteed 100% Personal Taste Shelves!
-        // Never dump random generic global SoundCloud editorial/chart shelves on the user
-        // when we have their real cloud play history or likes.
+        // Guaranteed 100% Personal Taste Shelves: never dump generic SoundCloud editorial/chart
+        // shelves on the user when we have their real cloud play history or likes.
         if !has_native_personalized {
             let mut owned_likes: Vec<Track> = Vec::new();
             let likes_slice: &[Track] = if !liked_seed_tracks.is_empty() {
@@ -1234,7 +1039,6 @@ impl SoundCloudClient {
                 let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
                 shelves.extend(personal_shelves.into_iter().take(remaining));
             } else if shelves.is_empty() && !editorial_fallback.is_empty() {
-                // Brand-new account with zero plays and zero likes: show editorial as last resort.
                 let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
                 shelves.extend(editorial_fallback.into_iter().take(remaining));
             }
@@ -1249,7 +1053,6 @@ impl SoundCloudClient {
         Ok(RecommendationsData {
             shelves,
             recent_tracks,
-            web_discover_token_expired,
         })
     }
 
@@ -1265,9 +1068,9 @@ impl SoundCloudClient {
             .collect())
     }
 
-    /// Fetches an official SoundCloud Discover system playlist (`/system-playlists/{urn}`)
-    /// via direct token, optional Web Discover Boost, OAuth gateway (`/discover/system-playlists/{urn}`),
-    /// or public `api-v2` (for public `artist-stations:` / `track-stations:`) and batch-hydrates stubs.
+    /// Fetches an official SoundCloud Discover system playlist via OAuth gateway
+    /// (`/discover/system-playlists/{urn}`) with public `api-v2` fallback for public
+    /// `artist-stations:` / `track-stations:`, then batch-hydrates any stub track entries.
     async fn fetch_system_playlist_tracks(&self, urn: &str) -> Result<Vec<Track>, String> {
         let clean_urn = sanitize_system_playlist_urn(urn)
             .ok_or_else(|| "Invalid SoundCloud system-playlist URN".to_string())?;
@@ -1275,53 +1078,34 @@ impl SoundCloudClient {
         let direct_url =
             format!("{SC_API_V2}/system-playlists/{encoded_urn}?access=playable,preview,blocked");
 
-        let resp: SystemPlaylistResponse = if self.has_direct_token().await {
-            self.api_request_json(Method::GET, &direct_url).await?
-        } else {
-            let mut got: Option<SystemPlaylistResponse> = None;
-            let mut first_err: Option<String> = None;
+        let mut got: Option<SystemPlaylistResponse> = None;
+        let mut first_err: Option<String> = None;
 
-            if self.has_web_discover_token().await {
-                match self
-                    .api_request_web_discover_json::<SystemPlaylistResponse>(&direct_url)
-                    .await
-                {
-                    Ok(r) => got = Some(r),
-                    Err(WebDiscoverRequestError::Unauthorized) => {}
-                    Err(WebDiscoverRequestError::Other(e)) => first_err = Some(e),
+        if self.has_oauth_session().await {
+            let gw_path = format!("/discover/system-playlists/{encoded_urn}");
+            match self
+                .gateway_request_json::<SystemPlaylistResponse>(Method::GET, &gw_path, None)
+                .await
+            {
+                Ok(r) => got = Some(r),
+                Err(e) => first_err = Some(e),
+            }
+        }
+
+        if got.is_none() {
+            match self
+                .api_request_json::<SystemPlaylistResponse>(Method::GET, &direct_url)
+                .await
+            {
+                Ok(r) => got = Some(r),
+                Err(e) => {
+                    return Err(first_err.unwrap_or(e));
                 }
             }
+        }
 
-            if got.is_none() && self.has_oauth_session().await {
-                let gw_path = format!("/discover/system-playlists/{encoded_urn}");
-                match self
-                    .gateway_request_json::<SystemPlaylistResponse>(Method::GET, &gw_path, None)
-                    .await
-                {
-                    Ok(r) => got = Some(r),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            }
-
-            // Public fallback for official public stations (`artist-stations:`, `track-stations:`).
-            if got.is_none() {
-                match self
-                    .api_request_json::<SystemPlaylistResponse>(Method::GET, &direct_url)
-                    .await
-                {
-                    Ok(r) => got = Some(r),
-                    Err(e) => {
-                        return Err(first_err.unwrap_or(e));
-                    }
-                }
-            }
-
-            got.ok_or_else(|| first_err.unwrap_or_else(|| "Failed to load mix".to_string()))?
-        };
+        let resp =
+            got.ok_or_else(|| first_err.unwrap_or_else(|| "Failed to load mix".to_string()))?;
 
         let ordered_ids: Vec<u64> = resp.tracks.iter().map(|t| t.id).collect();
         let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
@@ -1555,50 +1339,6 @@ mod tests {
             }
             _ => panic!("expected album"),
         }
-    }
-
-    #[test]
-    fn play_history_contexts_handles_string_id_system_playlists_and_skips_likes() {
-        let json = r#"{
-            "collection": [
-                {
-                    "context_type": "likes",
-                    "context_urn": "soundcloud:users:1"
-                },
-                {
-                    "context_type": "system-playlist",
-                    "context_urn": "soundcloud:system-playlists:discovery:1",
-                    "system_playlist": {
-                        "id": "soundcloud:system-playlists:discovery:1",
-                        "urn": "soundcloud:system-playlists:discovery:1",
-                        "title": "Discovery Mix",
-                        "track_count": 25
-                    }
-                },
-                {
-                    "context_type": "playlist",
-                    "playlist": {
-                        "id": 888,
-                        "title": "Late Night Album",
-                        "is_album": true,
-                        "track_count": 9,
-                        "user": { "id": 10, "username": "Nocturne" }
-                    }
-                },
-                {
-                    "context_type": "user",
-                    "user": {
-                        "id": 55,
-                        "username": "Four Tet"
-                    }
-                }
-            ]
-        }"#;
-
-        let resp: PlayHistoryContextsResponse = serde_json::from_str(json).unwrap();
-        let shelf = parse_play_history_contexts_shelf(resp, Language::En).expect("shelf");
-        assert_eq!(shelf.title, "Get back to it");
-        assert_eq!(shelf.items.len(), 3);
     }
 
     #[test]

@@ -203,8 +203,6 @@ pub struct HomeShelf {
 pub struct RecommendationsData {
     pub shelves: Vec<HomeShelf>,
     pub recent_tracks: Vec<Track>,
-    /// `true` when an optional secondary `web_discover_token` returned 401 and was bypassed.
-    pub web_discover_token_expired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -348,7 +346,6 @@ pub enum AppEvent {
     AuthVerified {
         user: User,
         client_id: Option<String>,
-        token: Option<String>,
     },
     AuthFailed {
         error: String,
@@ -364,12 +361,6 @@ pub enum AppEvent {
         api_host: String,
         user: User,
         flow_gen: u64,
-    },
-    WebDiscoverBoostVerified {
-        token: String,
-    },
-    WebDiscoverBoostFailed {
-        error: String,
     },
     SearchResults {
         tracks: Vec<Track>,
@@ -459,8 +450,6 @@ pub enum AppEvent {
     },
     LikesFailed(String),
     LikedTrackIdsLoaded(std::collections::HashSet<u64>),
-    PlayHistoryCleared,
-    PlayHistoryClearFailed(String),
     PlaylistsLoaded(Vec<Playlist>),
     PlaylistsFailed(String),
     PlaylistTracksLoaded {
