@@ -40,7 +40,7 @@ pub(crate) struct FullUserDto {
     pub playlist_count: Option<u64>,
     pub likes_count: Option<u64>,
     pub public_favorites_count: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     pub verified: bool,
     visuals: Option<VisualsWrapperDto>,
 }

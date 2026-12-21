@@ -978,6 +978,7 @@ impl SoundCloudClient {
         lang: Language,
         username: Option<&str>,
         liked_seed_tracks: &[Track],
+        session_recent_tracks: &[Track],
     ) -> Result<RecommendationsData, String> {
         if !self.has_oauth_session().await {
             return Err("Sign in with SoundCloud OAuth 2.1 to load recommendations".to_string());
@@ -1013,28 +1014,67 @@ impl SoundCloudClient {
             Ok(h_resp) => parse_play_history_tracks(h_resp),
             Err(_) => Vec::new(),
         };
-
         if !recent_tracks.is_empty() {
             self.hydrate_stub_or_preview_tracks(&mut recent_tracks).await;
         }
+        // Preserve in-session plays when `/discover/play-history` returns empty (e.g. upstream 403).
+        if !session_recent_tracks.is_empty() {
+            let mut seen_recent: HashSet<u64> = recent_tracks.iter().map(|t| t.id).collect();
+            for t in session_recent_tracks {
+                if recent_tracks.len() >= MAX_CLOUD_HISTORY {
+                    break;
+                }
+                if t.id > 0 && seen_recent.insert(t.id) {
+                    recent_tracks.push(t.clone());
+                }
+            }
+        }
 
         // Guaranteed 100% Personal Taste Shelves: never dump generic SoundCloud editorial/chart
-        // shelves on the user when we have their real cloud play history or likes.
+        // shelves or fail with upstream 403 when we have the user's real likes, playlists, or feed.
         if !has_native_personalized {
-            let mut owned_likes: Vec<Track> = Vec::new();
-            let likes_slice: &[Track] = if !liked_seed_tracks.is_empty() {
-                liked_seed_tracks
-            } else if let Some(uid) = self.current_user_id().await {
-                if let Ok((fetched, _)) = self.fetch_likes(uid, None).await {
-                    owned_likes = fetched;
+            fn push_seeds(pool: &mut Vec<Track>, seen: &mut HashSet<u64>, tracks: &[Track]) {
+                for t in tracks {
+                    if pool.len() >= 64 {
+                        break;
+                    }
+                    if t.id > 0 && seen.insert(t.id) {
+                        pool.push(t.clone());
+                    }
                 }
-                &owned_likes
-            } else {
-                &[]
-            };
+            }
+
+            let mut seed_pool: Vec<Track> = Vec::new();
+            let mut seen_seed_ids: HashSet<u64> = HashSet::new();
+            push_seeds(&mut seed_pool, &mut seen_seed_ids, liked_seed_tracks);
+
+            if seed_pool.len() < 12 {
+                let uid = self.current_user_id().await.unwrap_or(0);
+                if let Ok((fetched_likes, _)) = self.fetch_likes(uid, None).await {
+                    push_seeds(&mut seed_pool, &mut seen_seed_ids, &fetched_likes);
+                }
+            }
+
+            if seed_pool.len() < 6 {
+                let uid = self.current_user_id().await.unwrap_or(0);
+                let (feed_res, pls_res) = tokio::join!(
+                    self.fetch_following_feed(None),
+                    self.fetch_playlists(uid),
+                );
+                if let Ok(feed) = feed_res {
+                    let feed_tracks: Vec<Track> =
+                        feed.items.into_iter().map(|it| it.track).collect();
+                    push_seeds(&mut seed_pool, &mut seen_seed_ids, &feed_tracks);
+                }
+                if let Ok(pls) = pls_res {
+                    for pl in pls {
+                        push_seeds(&mut seed_pool, &mut seen_seed_ids, &pl.tracks);
+                    }
+                }
+            }
 
             let personal_shelves =
-                build_personal_taste_shelves(&recent_tracks, likes_slice, username, lang);
+                build_personal_taste_shelves(&recent_tracks, &seed_pool, username, lang);
             if !personal_shelves.is_empty() {
                 let remaining = MAX_HOME_SHELVES.saturating_sub(shelves.len());
                 shelves.extend(personal_shelves.into_iter().take(remaining));
@@ -1107,11 +1147,11 @@ impl SoundCloudClient {
         let resp =
             got.ok_or_else(|| first_err.unwrap_or_else(|| "Failed to load mix".to_string()))?;
 
-        let ordered_ids: Vec<u64> = resp.tracks.iter().map(|t| t.id).collect();
+        let ordered_ids: Vec<u64> = resp.tracks.iter().map(RawTrackDto::resolved_id).collect();
         let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
         let mut missing_ids = Vec::new();
         for raw in resp.tracks {
-            let id = raw.id;
+            let id = raw.resolved_id();
             if let Some(t) = map_raw_track(raw, false) {
                 by_id.insert(id, t);
             } else if id > 0 {
@@ -1131,7 +1171,7 @@ impl SoundCloudClient {
                 .await
             {
                 for item in hydrated {
-                    let id = item.id;
+                    let id = item.resolved_id();
                     if let Some(t) = map_raw_track(item, false) {
                         by_id.insert(id, t);
                     }

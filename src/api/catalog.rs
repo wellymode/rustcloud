@@ -28,6 +28,7 @@ pub(crate) struct RawPublisherMetaDto {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawTrackDto {
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     pub id: u64,
     pub urn: Option<String>,
     pub title: Option<String>,
@@ -41,10 +42,23 @@ pub(crate) struct RawTrackDto {
     pub access: Option<String>,
     pub created_at: Option<String>,
     pub display_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     pub user_favorite: bool,
     pub publisher_metadata: Option<RawPublisherMetaDto>,
     pub user: Option<RawUserDto>,
+}
+
+impl RawTrackDto {
+    pub(crate) fn resolved_id(&self) -> u64 {
+        if self.id > 0 {
+            return self.id;
+        }
+        self.urn
+            .as_deref()
+            .and_then(|u| u.rsplit(':').next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,7 +82,7 @@ struct TrackLikesResponse {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawPlaylistDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     pub id: u64,
     pub urn: Option<String>,
     pub title: Option<String>,
@@ -118,7 +132,7 @@ pub(crate) struct PlaylistsResponse {
 #[derive(Debug, Deserialize)]
 struct GatewayPagedTracksResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
-    collection: Vec<RawTrackDto>,
+    collection: Vec<serde_json::Value>,
     #[serde(default)]
     page: usize,
     #[serde(default)]
@@ -128,7 +142,25 @@ struct GatewayPagedTracksResponse {
 #[derive(Debug, Deserialize)]
 struct GatewayPagedPlaylistsResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
-    collection: Vec<RawPlaylistDto>,
+    collection: Vec<serde_json::Value>,
+}
+
+fn parse_gateway_track_entry(val: serde_json::Value) -> Option<RawTrackDto> {
+    let inner = val
+        .get("track")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(val);
+    serde_json::from_value::<RawTrackDto>(inner).ok()
+}
+
+fn parse_gateway_playlist_entry(val: serde_json::Value) -> Option<RawPlaylistDto> {
+    let inner = val
+        .get("playlist")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(val);
+    serde_json::from_value::<RawPlaylistDto>(inner).ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +204,10 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track> {
+    let id = raw.resolved_id();
+    if id == 0 {
+        return None;
+    }
     let title = normalize_nfc(raw.title.as_deref()?);
     if title.is_empty() {
         return None;
@@ -234,10 +270,10 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         .map(str::to_string);
 
     Some(Track {
-        id: raw.id,
+        id,
         urn: raw
             .urn
-            .unwrap_or_else(|| format!("soundcloud:tracks:{}", raw.id)),
+            .unwrap_or_else(|| format!("soundcloud:tracks:{id}")),
         title,
         artist,
         artist_id,
@@ -399,7 +435,7 @@ impl SoundCloudClient {
             };
             if let Ok(items) = batch_res {
                 for raw in items {
-                    let id = raw.id;
+                    let id = raw.resolved_id();
                     if let Some(track) = map_raw_track(raw, false) {
                         hydrated_map.insert(id, track);
                     }
@@ -454,6 +490,7 @@ impl SoundCloudClient {
             let mut tracks: Vec<Track> = resp
                 .collection
                 .into_iter()
+                .filter_map(parse_gateway_track_entry)
                 .filter_map(|t| map_raw_track(t, true))
                 .collect();
             self.hydrate_stub_or_preview_tracks(&mut tracks).await;
@@ -535,11 +572,21 @@ impl SoundCloudClient {
             let mut combined: Vec<(RawPlaylistDto, bool)> = Vec::new();
             let mut last_err: Option<String> = None;
             match own {
-                Ok(r) => combined.extend(r.collection.into_iter().map(|p| (p, false))),
+                Ok(r) => combined.extend(
+                    r.collection
+                        .into_iter()
+                        .filter_map(parse_gateway_playlist_entry)
+                        .map(|p| (p, false)),
+                ),
                 Err(e) => last_err = Some(e),
             }
             match liked {
-                Ok(r) => combined.extend(r.collection.into_iter().map(|p| (p, false))),
+                Ok(r) => combined.extend(
+                    r.collection
+                        .into_iter()
+                        .filter_map(parse_gateway_playlist_entry)
+                        .map(|p| (p, false)),
+                ),
                 Err(e) => {
                     if last_err.is_none() {
                         last_err = Some(e);
@@ -630,12 +677,15 @@ impl SoundCloudClient {
             Err(e) => return Err(e),
         };
 
-        let ordered_ids: Vec<u64> = raw.tracks.iter().map(|t| t.id).collect();
+        let ordered_ids: Vec<u64> = raw.tracks.iter().map(RawTrackDto::resolved_id).collect();
         let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());
         let mut missing_ids = Vec::new();
 
         for entry in raw.tracks {
-            let id = entry.id;
+            let id = entry.resolved_id();
+            if id == 0 {
+                continue;
+            }
             if let Some(track) = map_raw_track(entry, false) {
                 by_id.insert(id, track);
             } else {
@@ -655,7 +705,7 @@ impl SoundCloudClient {
                 .await
             {
                 for item in hydrated {
-                    let id = item.id;
+                    let id = item.resolved_id();
                     if let Some(track) = map_raw_track(item, false) {
                         by_id.insert(id, track);
                     }
@@ -891,6 +941,36 @@ mod tests {
             pls[0].share_url().as_deref(),
             Some("https://soundcloud.com/dj/sets/late-night-cloud")
         );
+    }
+
+    #[test]
+    fn gateway_track_parser_handles_null_user_favorite_urn_only_and_wrapped_entries() {
+        let wrapped = serde_json::json!({
+            "track": {
+                "urn": "soundcloud:tracks:998877",
+                "title": "OAuth Wrapped Track",
+                "duration": 210000,
+                "user_favorite": null,
+                "user": { "urn": "soundcloud:users:55", "username": "Producer" }
+            }
+        });
+        let raw = parse_gateway_track_entry(wrapped).expect("wrapped entry");
+        let track = map_raw_track(raw, true).expect("mapped track");
+        assert_eq!(track.id, 998877);
+        assert_eq!(track.artist_id, Some(55));
+        assert!(track.liked);
+
+        let direct = serde_json::json!({
+            "id": 112233,
+            "title": "Direct OAuth Track",
+            "duration": 180000,
+            "user_favorite": null,
+            "user": { "id": 77, "username": "Artist" }
+        });
+        let raw2 = parse_gateway_track_entry(direct).expect("direct entry");
+        let track2 = map_raw_track(raw2, false).expect("mapped direct");
+        assert_eq!(track2.id, 112233);
+        assert!(!track2.liked);
     }
 
     #[test]

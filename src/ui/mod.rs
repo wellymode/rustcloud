@@ -1357,12 +1357,13 @@ impl RustCloudApp {
         let lang = self.lang();
         let username = self.user.as_ref().map(|u| u.username.clone());
         let liked_seeds: Vec<Track> = self.likes.iter().take(48).cloned().collect();
+        let session_recent: Vec<Track> = self.cloud_play_history.iter().take(24).cloned().collect();
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
             match client
-                .fetch_recommendations(lang, username.as_deref(), &liked_seeds)
+                .fetch_recommendations(lang, username.as_deref(), &liked_seeds, &session_recent)
                 .await
             {
                 Ok(data) => {
@@ -2827,6 +2828,13 @@ impl RustCloudApp {
                         self.likes.extend(tracks);
                     } else {
                         self.likes = tracks;
+                        if self.nav_tab == NavTab::ForYou
+                            && self.rec_shelves.is_empty()
+                            && !self.rec_loading
+                            && !self.likes.is_empty()
+                        {
+                            self.load_recommendations();
+                        }
                     }
                     self.restamp_all_loaded_likes();
                 }
