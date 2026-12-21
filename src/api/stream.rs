@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
@@ -111,6 +111,17 @@ fn extract_url_host(url: &str) -> Option<String> {
     Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
+}
+
+pub(crate) fn rank_transcodings_for_telemetry(
+    transcodings: &[Transcoding],
+    prefer_hq: bool,
+) -> Option<&Transcoding> {
+    rank_transcodings_inner(transcodings, prefer_hq, false)
+        .into_iter()
+        .next()
+        .or_else(|| rank_preview_transcodings(transcodings).into_iter().next())
+        .or_else(|| transcodings.first())
 }
 
 #[derive(Debug, Deserialize)]
@@ -665,11 +676,16 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     }
 
     let is_sc_host = host.ends_with("soundcloud.com") || host.ends_with("soundcloud.cloud");
-    let req = if is_sc_host {
+    let mut req = if is_sc_host {
         sc.http.get(&target)
     } else {
         sc.media_http.get(&target)
     };
+    if is_sc_host {
+        if let Some(tok) = sc.oauth_token_value().await {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+    }
     let resp = req
         .send()
         .await
@@ -1058,12 +1074,24 @@ impl SoundCloudClient {
         &self,
         transcoding_url: &str,
         track_auth: Option<&str>,
+        send_auth: bool,
     ) -> Result<String, String> {
+        if send_auth {
+            self.ensure_fresh_oauth_token().await;
+        }
         let cid = self.get_or_fetch_client_id().await?;
         let target = build_transcoding_target(transcoding_url, &cid, track_auth);
-        let resp = self
-            .http
-            .get(&target)
+        let used_tok = if send_auth {
+            self.oauth_token_value().await
+        } else {
+            None
+        };
+        let mut req = self.http.get(&target);
+        if let Some(ref tok) = used_tok {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Transcoding resolve error: {e}"))?;
@@ -1076,6 +1104,28 @@ impl SoundCloudClient {
         }
 
         let first_status = resp.status();
+        if send_auth
+            && first_status == reqwest::StatusCode::UNAUTHORIZED
+            && self.has_refresh_token().await
+        {
+            if let Ok(new_tok) = self.refresh_web_session(used_tok.as_deref()).await {
+                let retry_resp = self
+                    .http
+                    .get(&target)
+                    .header(AUTHORIZATION, format!("OAuth {new_tok}"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Transcoding retry error: {e}"))?;
+                if retry_resp.status().is_success() {
+                    let resolved: TranscodingResolveResponse = retry_resp
+                        .json()
+                        .await
+                        .map_err(|e| format!("Transcoding JSON decode: {e}"))?;
+                    return Ok(resolved.url);
+                }
+            }
+        }
+
         if matches!(
             first_status,
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
@@ -1083,9 +1133,13 @@ impl SoundCloudClient {
             if let Ok(new_cid) = self.coalesced_refresh_client_id(Some(&cid)).await {
                 if new_cid != cid {
                     let retry_url = build_transcoding_target(transcoding_url, &new_cid, track_auth);
-                    let retry_resp = self
-                        .http
-                        .get(&retry_url)
+                    let mut retry_req = self.http.get(&retry_url);
+                    if send_auth {
+                        if let Some(tok) = self.oauth_token.read().await.as_deref() {
+                            retry_req = retry_req.header(AUTHORIZATION, format!("OAuth {tok}"));
+                        }
+                    }
+                    let retry_resp = retry_req
                         .send()
                         .await
                         .map_err(|e| format!("Transcoding retry error: {e}"))?;
@@ -1146,7 +1200,7 @@ impl SoundCloudClient {
         base_telemetry: &TrackPlaybackMeta,
         candidates: &[&Transcoding],
         track_auth: Option<&str>,
-        _send_auth: bool,
+        send_auth: bool,
         preview_dur_secs: f64,
         start_offset_secs: f64,
         sink: &dyn StreamSink,
@@ -1159,7 +1213,7 @@ impl SoundCloudClient {
         for t in candidates {
             let resolve_started = Instant::now();
             let Ok(media_url) = self
-                .resolve_transcoding_media_url_inner(&t.url, track_auth)
+                .resolve_transcoding_media_url_inner(&t.url, track_auth, send_auth)
                 .await
             else {
                 continue;
@@ -1254,7 +1308,7 @@ impl SoundCloudClient {
 
         // Paid Go+ OAuth tokens receive only CENC transcodings on authenticated `/tracks/{id}`.
         // Retry unauthenticated `api-v2` lookup once to fetch the public unencrypted 30s preview.
-        if initial_transcodings.is_empty() {
+        if self.has_direct_token().await || initial_transcodings.is_empty() {
             if let Ok(anon_track) = self.fetch_anonymous_track_dto(track_id).await {
                 let anon_dur = anon_track
                     .duration
@@ -1410,20 +1464,6 @@ impl SoundCloudClient {
             .unwrap_or_default();
         let ranked = rank_transcodings_for_format(&transcodings, prefer_hq, format_pref);
         if ranked.is_empty() {
-            if self.has_oauth_session().await {
-                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
-                    self,
-                    track_id,
-                    prefer_hq,
-                    0.0,
-                    effective_duration_secs,
-                    sink,
-                )
-                .await
-                {
-                    return Ok(outcome);
-                }
-            }
             return Err("Full track is unavailable (Go+ / DRM or preview only)".to_string());
         }
 
@@ -1432,7 +1472,7 @@ impl SoundCloudClient {
 
         for t in ranked {
             let media_url = match self
-                .resolve_transcoding_media_url_inner(&t.url, auth)
+                .resolve_transcoding_media_url_inner(&t.url, auth, true)
                 .await
             {
                 Ok(u) => u,
@@ -1493,7 +1533,6 @@ impl SoundCloudClient {
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
         let resolve_started = Instant::now();
-        let use_oauth_gateway = self.has_oauth_session().await;
         let track_url = format!(
             "{SC_API_V2}/tracks/{}?access=playable,preview,blocked",
             track_id
@@ -1575,30 +1614,13 @@ impl SoundCloudClient {
                 )
                 || all_locked_or_snipped;
 
-            // In OAuth 2.1 gateway mode, prefer the authenticated gateway stream first when
-            // seeking HQ or when the public track metadata is snipped/Go+.
-            if use_oauth_gateway && (track_is_snipped_or_go_plus || prefer_hq) {
-                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
-                    self,
-                    track_id,
-                    prefer_hq,
-                    start_offset_secs,
-                    effective_duration_secs,
-                    sink,
-                )
-                .await
-                {
-                    return Ok(outcome);
-                }
-            }
-
             let seeking_mid = start_offset_secs > 0.5;
             let ranked = rank_transcodings_inner(&transcodings, prefer_hq, seeking_mid);
             let auth = track.track_authorization.as_deref();
 
             for t in ranked {
                 let media_url = match self
-                    .resolve_transcoding_media_url_inner(&t.url, auth)
+                    .resolve_transcoding_media_url_inner(&t.url, auth, true)
                     .await
                 {
                     Ok(u) => u,
@@ -1661,35 +1683,6 @@ impl SoundCloudClient {
             initial_transcodings = transcodings;
         } else if let Err(e) = track_res {
             last_err = e;
-            if use_oauth_gateway {
-                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
-                    self,
-                    track_id,
-                    prefer_hq,
-                    start_offset_secs,
-                    effective_duration_secs,
-                    sink,
-                )
-                .await
-                {
-                    return Ok(outcome);
-                }
-            }
-        }
-
-        if use_oauth_gateway && !(track_is_snipped_or_go_plus || prefer_hq) {
-            if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
-                self,
-                track_id,
-                prefer_hq,
-                start_offset_secs,
-                effective_duration_secs,
-                sink,
-            )
-            .await
-            {
-                return Ok(outcome);
-            }
         }
 
         if let Some(preview_outcome) = self

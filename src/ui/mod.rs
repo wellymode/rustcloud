@@ -33,7 +33,8 @@ use crate::audio::{
     PlayTrackRequest, PlaybackSnapshot,
 };
 use crate::config::{
-    AppConfig, DownloadFormatPreference, Language, ThemeMode, MIN_WINDOW_OPACITY,
+    extract_smart_cookies, normalize_oauth_token, AppConfig, DownloadFormatPreference, Language,
+    ThemeMode, MIN_WINDOW_OPACITY,
 };
 use crate::i18n::{count_files, format_limit_label, plural_ru, tr};
 use crate::lyrics::{fetch_lyrics, normalize_soundcloud_meta};
@@ -88,11 +89,8 @@ pub struct RustCloudApp {
     pub nav_tab: NavTab,
     pub user: Option<User>,
     pub auth_verifying: bool,
-    pub oauth_in_progress: bool,
-    pub oauth_pending_url: Option<String>,
-    pub oauth_pending_host: Option<String>,
-    oauth_cancel: Option<Arc<AtomicBool>>,
-    oauth_flow_gen: u64,
+    pub token_input: String,
+    pub refresh_token_input: String,
 
     // Search
     pub search_mode: SearchMode,
@@ -154,6 +152,8 @@ pub struct RustCloudApp {
     pub for_you_tab: ForYouTab,
     pub rec_shelves: Vec<HomeShelf>,
     pub cloud_play_history: Vec<Track>,
+    pub history_clear_confirm: bool,
+    pub history_clearing: bool,
     pub rec_loading: bool,
     pub rec_loaded_once: bool,
     pub rec_error: Option<String>,
@@ -273,14 +273,23 @@ impl RustCloudApp {
             }
         });
 
-        let client = SoundCloudClient::new(cfg.client_id.clone())
-            .expect("HTTP client initialization failed");
-        rt.block_on(async {
-            client
-                .set_oauth_session_id(cfg.oauth_session_id.clone())
-                .await;
-            client.set_oauth_api_host(cfg.oauth_api_host.clone()).await;
-        });
+        let client = SoundCloudClient::new(
+            cfg.oauth_token.clone(),
+            cfg.oauth_refresh_token.clone(),
+            cfg.client_id.clone(),
+        )
+        .expect("HTTP client initialization failed");
+        {
+            let tx_ref = event_tx.clone();
+            let wake_ref = wake_ui.clone();
+            client.set_on_tokens_refreshed(Some(Arc::new(move |oauth_token, oauth_refresh_token| {
+                let _ = tx_ref.send(AppEvent::TokensRefreshed {
+                    oauth_token,
+                    oauth_refresh_token,
+                });
+                wake_ref();
+            })));
+        }
 
         let eq_params = Arc::new(EqParams::default());
         eq_params.set(cfg.eq_enabled, &cfg.eq_gains, cfg.eq_no_clip);
@@ -374,11 +383,8 @@ impl RustCloudApp {
             nav_tab: NavTab::Search,
             user: None,
             auth_verifying: false,
-            oauth_in_progress: false,
-            oauth_pending_url: None,
-            oauth_pending_host: None,
-            oauth_cancel: None,
-            oauth_flow_gen: 0,
+            token_input: String::new(),
+            refresh_token_input: String::new(),
             search_mode: SearchMode::Tracks,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -430,6 +436,8 @@ impl RustCloudApp {
             for_you_tab: ForYouTab::MoreOfWhatYouLike,
             rec_shelves: Vec::new(),
             cloud_play_history: Vec::new(),
+            history_clear_confirm: false,
+            history_clearing: false,
             rec_loading: false,
             rec_loaded_once: false,
             rec_error: None,
@@ -494,7 +502,7 @@ impl RustCloudApp {
             last_winit_blur: winit_blur,
         };
 
-        if app.has_oauth_session() {
+        if app.has_direct_token() {
             app.verify_session();
         }
         app
@@ -504,8 +512,12 @@ impl RustCloudApp {
         self.cfg.language
     }
 
-    pub fn has_oauth_session(&self) -> bool {
-        self.cfg.oauth_session_id.is_some()
+    pub fn has_direct_token(&self) -> bool {
+        self.cfg.oauth_token.is_some() || self.cfg.oauth_refresh_token.is_some()
+    }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.cfg.oauth_refresh_token.is_some()
     }
 
     pub fn set_language(&mut self, lang: Language) {
@@ -837,7 +849,7 @@ impl RustCloudApp {
     }
 
     pub fn verify_session(&mut self) {
-        if !self.has_oauth_session() {
+        if !self.has_direct_token() {
             return;
         }
         self.auth_verifying = true;
@@ -845,12 +857,14 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.verify_session_and_fetch_me().await {
+            match client.verify_token_and_fetch_me().await {
                 Ok(user) => {
                     let cid = client.current_client_id().await;
                     let _ = tx.send(AppEvent::AuthVerified {
                         user,
                         client_id: cid,
+                        token: None,
+                        refresh_token: None,
                     });
                 }
                 Err(error) => {
@@ -862,47 +876,6 @@ impl RustCloudApp {
             }
             wake();
         });
-    }
-
-    pub fn start_browser_oauth_login(&mut self) {
-        self.cancel_browser_oauth_login();
-        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
-        let flow_gen = self.oauth_flow_gen;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.oauth_cancel = Some(cancel.clone());
-        self.oauth_in_progress = true;
-        self.oauth_pending_url = None;
-        self.oauth_pending_host = None;
-
-        let http = self.client.http_client();
-        let custom_host = self.cfg.custom_oauth_api_host.clone();
-        let tx = self.event_tx.clone();
-        let wake = self.wake_ui.clone();
-        self.rt.spawn(async move {
-            crate::api::oauth_login::run_browser_oauth_flow(
-                http,
-                custom_host,
-                cancel,
-                flow_gen,
-                tx,
-                wake,
-            )
-            .await;
-        });
-        self.push_info(tr(
-            self.lang(),
-            "Opening SoundCloud sign-in in your browser...",
-            "Открываем вход SoundCloud в браузере...",
-        ));
-    }
-
-    pub fn cancel_browser_oauth_login(&mut self) {
-        if let Some(flag) = self.oauth_cancel.take() {
-            flag.store(true, Ordering::Release);
-        }
-        self.oauth_in_progress = false;
-        self.oauth_pending_url = None;
-        self.oauth_pending_host = None;
     }
 
     pub fn check_for_updates(&mut self) {
@@ -920,11 +893,97 @@ impl RustCloudApp {
         });
     }
 
+    pub fn submit_manual_token(&mut self) {
+        let lang = self.lang();
+        let parsed = extract_smart_cookies(&self.token_input);
+        let extra_refresh = if !self.refresh_token_input.trim().is_empty() {
+            let parsed_rt = extract_smart_cookies(&self.refresh_token_input);
+            parsed_rt
+                .oauth_refresh_token
+                .or_else(|| normalize_oauth_token(&self.refresh_token_input))
+        } else {
+            None
+        };
+        let tok = parsed.oauth_token;
+        let rt = extra_refresh.or(parsed.oauth_refresh_token);
+
+        if tok.is_none() && rt.is_none() {
+            self.push_error(tr(
+                lang,
+                "Could not extract a valid oauth_token or oauth_refresh_token",
+                "Не удалось извлечь корректный oauth_token или oauth_refresh_token",
+            ));
+            return;
+        }
+        self.token_input.clear();
+        self.refresh_token_input.clear();
+        self.apply_direct_tokens(tok, rt);
+        self.push_info(tr(lang, "Verifying session...", "Проверка сессии..."));
+    }
+
+    pub fn attach_refresh_token(&mut self) {
+        let lang = self.lang();
+        let parsed = extract_smart_cookies(&self.refresh_token_input);
+        let Some(rt) = parsed
+            .oauth_refresh_token
+            .or_else(|| normalize_oauth_token(&self.refresh_token_input))
+        else {
+            self.push_error(tr(
+                lang,
+                "Could not extract a valid oauth_refresh_token",
+                "Не удалось извлечь корректный oauth_refresh_token",
+            ));
+            return;
+        };
+        self.refresh_token_input.clear();
+        self.cfg.oauth_refresh_token = Some(rt.clone());
+        self.save_config();
+        let client = self.client.clone();
+        self.rt.spawn(async move {
+            client.set_oauth_refresh_token(Some(rt)).await;
+        });
+        self.push_info(tr(
+            lang,
+            "Auto-refresh enabled (oauth_refresh_token saved)",
+            "Автообновление сессии включено (oauth_refresh_token сохранён)",
+        ));
+    }
+
+    fn apply_direct_tokens(&mut self, token: Option<String>, refresh_token: Option<String>) {
+        self.auth_verifying = true;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            match client
+                .verify_candidate_tokens(token.as_deref(), refresh_token.as_deref())
+                .await
+            {
+                Ok((user, final_tok, final_refresh)) => {
+                    let cid = client.current_client_id().await;
+                    let _ = tx.send(AppEvent::AuthVerified {
+                        user,
+                        client_id: cid,
+                        token: Some(final_tok),
+                        refresh_token: final_refresh,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::AuthFailed {
+                        error,
+                        from_saved_session: false,
+                    });
+                }
+            }
+            wake();
+        });
+    }
+
     pub fn sign_out(&mut self) {
-        self.cancel_browser_oauth_login();
         self.auth_verifying = false;
-        let old_session_id = self.cfg.oauth_session_id.take();
-        let old_api_host = self.cfg.oauth_api_host.take();
+        self.cfg.oauth_token = None;
+        self.cfg.oauth_refresh_token = None;
+        self.refresh_token_input.clear();
         self.save_config();
 
         self.user = None;
@@ -932,20 +991,19 @@ impl RustCloudApp {
         self.liked_track_ids.clear();
         self.liked_track_ids.shrink_to_fit();
         self.likes_next_href = None;
+        self.history_clear_confirm = false;
+        self.history_clearing = false;
         self.clear_feed_state();
         self.clear_recommendations_state();
         self.playlists.clear();
         self.close_playlist_detail();
 
         let client = self.client.clone();
-        let http = client.http_client();
         self.rt.spawn(async move {
-            if let Some(sid) = old_session_id {
-                SoundCloudClient::logout_remote_session(http, sid, old_api_host).await;
-            }
-            client.set_oauth_session_id(None).await;
-            client.set_oauth_api_host(None).await;
+            client.set_oauth_token(None).await;
+            client.set_oauth_refresh_token(None).await;
             client.set_user_id(None).await;
+            client.set_analytics_id(None).await;
         });
         self.push_info(tr(self.lang(), "Signed out", "Вы вышли из аккаунта"));
     }
@@ -1310,6 +1368,8 @@ impl RustCloudApp {
         self.rec_shelves.shrink_to_fit();
         self.cloud_play_history.clear();
         self.cloud_play_history.shrink_to_fit();
+        self.history_clear_confirm = false;
+        self.history_clearing = false;
         self.rec_loading = false;
         self.rec_loaded_once = false;
         self.rec_error = None;
@@ -1332,20 +1392,48 @@ impl RustCloudApp {
     }
 
     fn record_cloud_history_optimistic(&mut self, track: Track) {
-        if self.user.is_some() && track.id > 0 {
+        if self.has_direct_token() && track.id > 0 {
             self.cloud_play_history.retain(|t| t.id != track.id);
             self.cloud_play_history.insert(0, track);
             self.cloud_play_history.truncate(MAX_CLOUD_HISTORY);
         }
     }
 
-    /// Loads native SoundCloud Home shelves and cloud play history strictly on demand
-    /// via the durable OAuth 2.1 gateway session.
+    pub fn clear_cloud_play_history(&mut self) {
+        if self.history_clearing || !self.has_direct_token() {
+            return;
+        }
+        self.history_clear_confirm = false;
+        self.history_clearing = true;
+        self.push_info(tr(
+            self.lang(),
+            "Clearing SoundCloud history...",
+            "Очистка истории SoundCloud...",
+        ));
+
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            match client.clear_play_history().await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::PlayHistoryCleared);
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::PlayHistoryClearFailed(err));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Loads native SoundCloud Home shelves (`/me/play-history/contexts` + `/mixed-selections`)
+    /// and cloud play history (`/me/play-history/tracks`) strictly on demand.
     pub fn load_recommendations(&mut self) {
         if self.rec_loading {
             return;
         }
-        if self.user.is_none() && !self.has_oauth_session() {
+        if !self.has_direct_token() {
             self.clear_recommendations_state();
             return;
         }
@@ -1354,18 +1442,12 @@ impl RustCloudApp {
         self.rec_loading = true;
         self.rec_error = None;
 
-        let lang = self.lang();
-        let username = self.user.as_ref().map(|u| u.username.clone());
-        let liked_seeds: Vec<Track> = self.likes.iter().take(48).cloned().collect();
-        let session_recent: Vec<Track> = self.cloud_play_history.iter().take(24).cloned().collect();
         let client = self.client.clone();
+        let lang = self.lang();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client
-                .fetch_recommendations(lang, username.as_deref(), &liked_seeds, &session_recent)
-                .await
-            {
+            match client.fetch_recommendations(lang).await {
                 Ok(data) => {
                     let _ = tx.send(AppEvent::RecommendationsLoaded { gen, data });
                 }
@@ -2410,15 +2492,37 @@ impl RustCloudApp {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                AppEvent::AuthVerified { user, client_id } => {
+                AppEvent::AuthVerified {
+                    user,
+                    client_id,
+                    token,
+                    refresh_token,
+                } => {
                     self.auth_verifying = false;
+                    let mut should_save = false;
+                    if let Some(tok) = token {
+                        self.cfg.oauth_token = Some(tok);
+                        self.cfg.oauth_refresh_token = refresh_token;
+                        self.clear_recommendations_state();
+                        should_save = true;
+                    }
                     if let Some(cid) = client_id {
                         if self.cfg.client_id.as_deref() != Some(cid.as_str()) {
                             self.cfg.client_id = Some(cid);
-                            let _ = self.cfg.save_to(&self.cfg_path);
+                            should_save = true;
+                        }
+                    }
+                    if should_save {
+                        if let Err(err) = self.cfg.save_to(&self.cfg_path) {
+                            let msg = match self.lang() {
+                                Language::En => format!("Failed to save session: {err}"),
+                                Language::Ru => format!("Не удалось сохранить сессию: {err}"),
+                            };
+                            self.push_error(msg);
                         }
                     }
                     let uid = user.id;
+                    let analytics_id = user.analytics_id.clone();
                     let name = user.username.clone();
                     let user_changed = self.user.as_ref().map(|u| u.id) != Some(uid);
                     self.user = Some(user);
@@ -2430,6 +2534,7 @@ impl RustCloudApp {
                     let client = self.client.clone();
                     self.rt.spawn(async move {
                         client.set_user_id(Some(uid)).await;
+                        client.set_analytics_id(analytics_id).await;
                     });
                     let sign_msg = match self.lang() {
                         Language::En => format!("Signed in as {name}"),
@@ -2444,83 +2549,39 @@ impl RustCloudApp {
                         self.load_recommendations();
                     }
                 }
-                AppEvent::OAuthLoginUrlReady {
-                    auth_url,
-                    api_host,
-                    flow_gen,
+                AppEvent::TokensRefreshed {
+                    oauth_token,
+                    oauth_refresh_token,
                 } => {
-                    if flow_gen != self.oauth_flow_gen {
-                        continue;
+                    self.cfg.oauth_token = Some(oauth_token);
+                    if oauth_refresh_token.is_some() {
+                        self.cfg.oauth_refresh_token = oauth_refresh_token;
                     }
-                    self.oauth_pending_url = Some(auth_url);
-                    self.oauth_pending_host = Some(api_host);
-                }
-                AppEvent::OAuthSessionCompleted {
-                    session_id,
-                    api_host,
-                    user,
-                    flow_gen,
-                } => {
-                    if flow_gen != self.oauth_flow_gen {
-                        continue;
-                    }
-                    self.cancel_browser_oauth_login();
-                    self.auth_verifying = false;
-                    self.cfg.oauth_session_id = Some(session_id.clone());
-                    self.cfg.oauth_api_host = Some(api_host.clone());
-                    if let Err(err) = self.cfg.save_to(&self.cfg_path) {
-                        let msg = match self.lang() {
-                            Language::En => format!("Failed to save OAuth session: {err}"),
-                            Language::Ru => format!("Не удалось сохранить OAuth-сессию: {err}"),
-                        };
-                        self.push_error(msg);
-                    }
-                    let uid = user.id;
-                    let name = user.username.clone();
-                    self.rt.block_on(async {
-                        self.client.set_oauth_session_id(Some(session_id)).await;
-                        self.client.set_oauth_api_host(Some(api_host)).await;
-                        self.client.set_user_id(Some(uid)).await;
-                    });
-                    self.user = Some(user);
-                    self.liked_track_ids.clear();
-                    self.clear_feed_state();
-                    self.clear_recommendations_state();
-                    let sign_msg = match self.lang() {
-                        Language::En => format!("Signed in as {name} (OAuth 2.1)"),
-                        Language::Ru => format!("Вы вошли как {name} (OAuth 2.1)"),
-                    };
-                    self.push_info(sign_msg);
-                    self.load_likes(false);
-                    self.load_playlists();
-                    if self.nav_tab == NavTab::Following {
-                        self.load_following_feed(false);
-                    } else if self.nav_tab == NavTab::ForYou {
-                        self.load_recommendations();
-                    }
+                    let _ = self.cfg.save_to(&self.cfg_path);
                 }
                 AppEvent::AuthFailed {
                     error,
                     from_saved_session,
                 } => {
                     self.auth_verifying = false;
-                    if !from_saved_session {
-                        self.cancel_browser_oauth_login();
-                    }
-                    if from_saved_session && error.contains("401") {
-                        self.cfg.oauth_session_id = None;
-                        self.cfg.oauth_api_host = None;
+                    if from_saved_session
+                        && (error.contains("401")
+                            || error.contains("Invalid oauth_token")
+                            || error.contains("invalid_grant"))
+                    {
+                        self.cfg.oauth_token = None;
+                        self.cfg.oauth_refresh_token = None;
                         self.save_config();
                         let client = self.client.clone();
                         self.rt.spawn(async move {
-                            client.set_oauth_session_id(None).await;
-                            client.set_oauth_api_host(None).await;
+                            client.set_oauth_token(None).await;
+                            client.set_oauth_refresh_token(None).await;
                             client.set_user_id(None).await;
                         });
                         self.push_error(tr(
                             self.lang(),
-                            "Saved OAuth session expired — please sign in again",
-                            "Сохранённая OAuth-сессия истекла — войдите заново",
+                            "Saved session expired — please sign in again",
+                            "Сохранённая сессия истекла — войдите заново",
                         ));
                     } else {
                         let msg = match self.lang() {
@@ -2828,13 +2889,6 @@ impl RustCloudApp {
                         self.likes.extend(tracks);
                     } else {
                         self.likes = tracks;
-                        if self.nav_tab == NavTab::ForYou
-                            && self.rec_shelves.is_empty()
-                            && !self.rec_loading
-                            && !self.likes.is_empty()
-                        {
-                            self.load_recommendations();
-                        }
                     }
                     self.restamp_all_loaded_likes();
                 }
@@ -2844,6 +2898,25 @@ impl RustCloudApp {
                         self.liked_track_ids.insert(t.id);
                     }
                     self.restamp_all_loaded_likes();
+                }
+                AppEvent::PlayHistoryCleared => {
+                    self.history_clearing = false;
+                    self.history_clear_confirm = false;
+                    self.cloud_play_history.clear();
+                    self.rec_shelves.retain(|s| s.id != "play-history:contexts");
+                    self.push_info(tr(
+                        self.lang(),
+                        "SoundCloud listening history cleared",
+                        "История прослушиваний SoundCloud очищена",
+                    ));
+                }
+                AppEvent::PlayHistoryClearFailed(err) => {
+                    self.history_clearing = false;
+                    let msg = match self.lang() {
+                        Language::En => format!("Failed to clear history: {err}"),
+                        Language::Ru => format!("Не удалось очистить историю: {err}"),
+                    };
+                    self.push_error(msg);
                 }
                 AppEvent::LikesFailed(err) => {
                     self.likes_loading = false;
@@ -3435,6 +3508,8 @@ impl RustCloudApp {
                 self.navigate_profile_back();
             } else if self.nav_tab == NavTab::ForYou && self.rec_selected_playlist_id.is_some() {
                 self.close_recommended_playlist();
+            } else if self.nav_tab == NavTab::ForYou && self.history_clear_confirm {
+                self.history_clear_confirm = false;
             } else if self.nav_tab == NavTab::Playlists && self.selected_playlist_id.is_some() {
                 if self.rename_playlist_open {
                     self.rename_playlist_open = false;

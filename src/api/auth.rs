@@ -1,8 +1,124 @@
-use reqwest::Client;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use reqwest::{Client, Method, StatusCode};
+use serde::Deserialize;
 
 use crate::api::catalog::normalize_nfc;
-use crate::api::{SoundCloudClient, SC_BASE_URL};
+use crate::api::{SoundCloudClient, SC_API_V2, SC_BASE_URL};
+use crate::config::normalize_oauth_token;
 use crate::models::User;
+
+const SC_SECURE_OAUTH_TOKEN_URL: &str = "https://secure.soundcloud.com/oauth/token";
+const SC_WEB_REFRESH_URLS: &[&str] = &[
+    "https://soundcloud.com/-/refresh-token",
+    "https://soundcloud.com/n/api/refresh-token",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JwtClaims {
+    pub client_id: Option<String>,
+    pub exp: Option<u64>,
+}
+
+/// Zero-dependency RFC 4648 base64 / base64url decoder for inspecting JWT claims.
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4 + 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Parses unverified JWT claims (`client_id`, `exp`) from a SoundCloud web `oauth_token`.
+/// Returns `None` for non-JWT tokens (e.g. classic `2-...` tokens).
+pub(crate) fn parse_jwt_claims(token: &str) -> Option<JwtClaims> {
+    let mut parts = token.trim().split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = decode_base64url(payload_b64)?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let obj = val.as_object()?;
+    let client_id = obj
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let exp = obj.get("exp").and_then(|v| v.as_u64());
+    if client_id.is_none() && exp.is_none() {
+        return None;
+    }
+    Some(JwtClaims { client_id, exp })
+}
+
+/// Returns `true` when `token` is a JWT whose `exp` is within `lead_secs` of now.
+pub(crate) fn is_jwt_expiring_soon(token: &str, lead_secs: u64) -> bool {
+    let Some(exp) = parse_jwt_claims(token).and_then(|c| c.exp) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    now.saturating_add(lead_secs) >= exp
+}
+
+/// Extracts a cookie value from HTTP `Set-Cookie` response headers.
+pub(crate) fn extract_set_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let first_part = raw.split(';').next().unwrap_or("").trim();
+        let Some((k, v)) = first_part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(name) {
+            if let Some(clean) = normalize_oauth_token(v.trim()) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenRefreshResponse {
+    access_token: Option<String>,
+    oauth_token: Option<String>,
+    refresh_token: Option<String>,
+    oauth_refresh_token: Option<String>,
+}
+
+enum RefreshAttemptError {
+    Rejected(String),
+    Transient(String),
+}
 
 fn detect_go_plus_product(prod_id: &str, prod_name: &str) -> (bool, Option<String>) {
     let id_trimmed = prod_id.trim();
@@ -79,6 +195,8 @@ fn consume_literal<'a>(s: &'a str, lit: &str) -> Option<&'a str> {
 #[derive(Debug, Clone)]
 pub(crate) struct ClientBootstrap {
     pub client_id: String,
+    pub app_version: Option<String>,
+    pub anonymous_id: Option<String>,
 }
 
 /// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
@@ -99,6 +217,52 @@ pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
             if let Some(end) = s.find('"') {
                 if end > 0 {
                     return Some(s[..end].to_string());
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Pulls SoundCloud's `window.__sc_version` numeric build identifier from homepage HTML.
+pub fn extract_app_version_from_html(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(idx) = rest.find("__sc_version") {
+        let after = &rest[idx + "__sc_version".len()..];
+        if let Some(after_eq) = consume_literal(after, "=") {
+            let trimmed = skip_ws(after_eq);
+            if let Some(inner) = trimmed.strip_prefix('"').or_else(|| trimmed.strip_prefix('\'')) {
+                let q = trimmed.as_bytes()[0] as char;
+                if let Some(end) = inner.find(q) {
+                    let cand = inner[..end].trim().trim_end_matches('!');
+                    if !cand.is_empty() && cand.bytes().all(|b| b.is_ascii_digit()) {
+                        return Some(cand.to_string());
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Pulls SoundCloud's `anonymousId` string (`NNNNNN-NNNNNN-NNNNNN-NNNNNN`) from hydration HTML.
+pub fn extract_anonymous_id_from_hydration(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(idx) = rest.find("\"hydratable\"") {
+        let after = &rest[idx + "\"hydratable\"".len()..];
+        if let Some(s) = consume_literal(after, ":")
+            .and_then(|s| consume_literal(s, "\"anonymousId\""))
+            .and_then(|s| consume_literal(s, ","))
+            .and_then(|s| consume_literal(s, "\"data\""))
+            .and_then(|s| consume_literal(s, ":"))
+            .and_then(|s| consume_literal(s, "\""))
+        {
+            if let Some(end) = s.find('"') {
+                let cand = s[..end].trim();
+                if !cand.is_empty() && cand != "undefined" {
+                    return Some(cand.to_string());
                 }
             }
         }
@@ -164,8 +328,15 @@ pub(crate) async fn scrape_client_bootstrap(client: &Client) -> Result<ClientBoo
         .await
         .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
 
+    let app_version = extract_app_version_from_html(&html);
+    let anonymous_id = extract_anonymous_id_from_hydration(&html);
+
     if let Some(cid) = extract_client_id_from_hydration(&html) {
-        return Ok(ClientBootstrap { client_id: cid });
+        return Ok(ClientBootstrap {
+            client_id: cid,
+            app_version,
+            anonymous_id,
+        });
     }
 
     // Fallback to scanning the last few JS asset bundles (where SoundCloud keeps config).
@@ -178,7 +349,11 @@ pub(crate) async fn scrape_client_bootstrap(client: &Client) -> Result<ClientBoo
             continue;
         };
         if let Some(cid) = extract_client_id_from_js(&js) {
-            return Ok(ClientBootstrap { client_id: cid });
+            return Ok(ClientBootstrap {
+                client_id: cid,
+                app_version,
+                anonymous_id,
+            });
         }
     }
 
@@ -262,28 +437,314 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
 }
 
 impl SoundCloudClient {
-    /// Verifies the stored OAuth 2.1 gateway `session_id` against `/me`
-    /// and returns the authenticated user profile.
-    pub async fn verify_session_and_fetch_me(&self) -> Result<User, String> {
-        let Some(sid) = self.current_oauth_session_id().await else {
-            return Err("Missing OAuth session".to_string());
+    async fn refresh_token_pair_once(
+        &self,
+        current_token: Option<&str>,
+        refresh_token: &str,
+    ) -> Result<(String, Option<String>), RefreshAttemptError> {
+        let mut last_err = RefreshAttemptError::Transient(
+            "Session refresh did not return a new oauth_token".to_string(),
+        );
+
+        // 1. Direct SoundCloud Web SPA refresh (`POST https://secure.soundcloud.com/oauth/token`),
+        //    matching SoundCloud's own `refreshAuthTokenCookie` flow.
+        let jwt_cid = current_token
+            .and_then(parse_jwt_claims)
+            .and_then(|c| c.client_id);
+        let fallback_cid = if jwt_cid.is_none() {
+            self.get_or_fetch_client_id().await.ok()
+        } else {
+            None
         };
-        let mut last_err = "OAuth session expired".to_string();
-        for host in self.active_oauth_hosts().await {
-            match crate::api::oauth_login::fetch_gateway_me(&self.http, &host, &sid).await {
-                Ok(user) => {
-                    self.set_user_id(Some(user.id)).await;
-                    return Ok(user);
+        if let Some(cid) = jwt_cid.or(fallback_cid) {
+            let body = format!(
+                "grant_type=refresh_token&client_id={}&refresh_token={}",
+                urlencoding::encode(&cid),
+                urlencoding::encode(refresh_token),
+            );
+            match self
+                .http
+                .post(SC_SECURE_OAUTH_TOKEN_URL)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(ACCEPT, "application/json")
+                .header(ORIGIN, SC_BASE_URL)
+                .header(REFERER, "https://soundcloud.com/")
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        if let Ok(parsed) =
+                            serde_json::from_str::<OAuthTokenRefreshResponse>(&text)
+                        {
+                            let new_access = parsed
+                                .access_token
+                                .as_deref()
+                                .or(parsed.oauth_token.as_deref())
+                                .and_then(normalize_oauth_token);
+                            if let Some(access) = new_access {
+                                let rotated_refresh = parsed
+                                    .refresh_token
+                                    .as_deref()
+                                    .or(parsed.oauth_refresh_token.as_deref())
+                                    .and_then(normalize_oauth_token);
+                                return Ok((access, rotated_refresh));
+                            }
+                        }
+                        last_err = RefreshAttemptError::Transient(
+                            "Token refresh response missing access_token".to_string(),
+                        );
+                    } else {
+                        let snippet: String = text.trim().chars().take(160).collect();
+                        let msg = if snippet.is_empty() {
+                            format!("HTTP {status}")
+                        } else {
+                            format!("HTTP {status}: {snippet}")
+                        };
+                        let lower = text.to_ascii_lowercase();
+                        if status == StatusCode::UNAUTHORIZED
+                            || (status == StatusCode::BAD_REQUEST
+                                && (lower.contains("invalid_grant")
+                                    || lower.contains("invalid_token")
+                                    || lower.contains("expired")))
+                        {
+                            last_err = RefreshAttemptError::Rejected(msg);
+                        } else {
+                            last_err = RefreshAttemptError::Transient(msg);
+                        }
+                    }
                 }
                 Err(e) => {
-                    last_err = e;
-                    if last_err.contains("401") {
-                        break;
-                    }
+                    last_err = RefreshAttemptError::Transient(format!("Refresh network error: {e}"));
                 }
             }
         }
+
+        // 2. Fallback to SoundCloud Web cookie refresh proxy endpoints (`/-/refresh-token` and
+        //    `/n/api/refresh-token`), which accept `Cookie: oauth_token=...; oauth_refresh_token=...`
+        //    and return rotated cookies via `Set-Cookie` (or JSON).
+        let cookie_header = match current_token {
+            Some(tok) if !tok.is_empty() => {
+                format!("oauth_token={tok}; oauth_refresh_token={refresh_token}")
+            }
+            _ => format!("oauth_refresh_token={refresh_token}"),
+        };
+
+        for endpoint in SC_WEB_REFRESH_URLS {
+            let Ok(resp) = self
+                .http
+                .post(*endpoint)
+                .header(COOKIE, &cookie_header)
+                .header(ACCEPT, "application/json")
+                .header(ORIGIN, SC_BASE_URL)
+                .header(REFERER, "https://soundcloud.com/")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let mut new_access = extract_set_cookie_value(&headers, "oauth_token");
+                let mut new_refresh = extract_set_cookie_value(&headers, "oauth_refresh_token");
+                if new_access.is_none() || new_refresh.is_none() {
+                    if let Ok(parsed) = serde_json::from_str::<OAuthTokenRefreshResponse>(&text) {
+                        if new_access.is_none() {
+                            new_access = parsed
+                                .access_token
+                                .as_deref()
+                                .or(parsed.oauth_token.as_deref())
+                                .and_then(normalize_oauth_token);
+                        }
+                        if new_refresh.is_none() {
+                            new_refresh = parsed
+                                .refresh_token
+                                .as_deref()
+                                .or(parsed.oauth_refresh_token.as_deref())
+                                .and_then(normalize_oauth_token);
+                        }
+                    }
+                }
+                if let Some(access) = new_access {
+                    return Ok((access, new_refresh));
+                }
+            } else if status == StatusCode::UNAUTHORIZED {
+                last_err = RefreshAttemptError::Rejected(format!("HTTP {status}"));
+            }
+        }
+
         Err(last_err)
+    }
+
+    /// Coalesced single-flight SoundCloud web session refresh using `oauth_refresh_token`.
+    /// Because SoundCloud refresh tokens are single-use, concurrent callers share one in-flight
+    /// refresh under `token_refresh_gate` and immediately persist rotated credentials.
+    pub(crate) async fn refresh_web_session(
+        &self,
+        failed_token: Option<&str>,
+    ) -> Result<String, String> {
+        let _guard = self.token_refresh_gate.lock().await;
+
+        let current_tok = self.oauth_token.read().await.clone();
+        if let (Some(failed), Some(cur)) = (failed_token, current_tok.as_deref()) {
+            if cur != failed {
+                return Ok(cur.to_string());
+            }
+        }
+
+        let Some(rt) = self.oauth_refresh_token.read().await.clone() else {
+            return Err("No oauth_refresh_token available".to_string());
+        };
+
+        match self
+            .refresh_token_pair_once(current_tok.as_deref(), &rt)
+            .await
+        {
+            Ok((new_access, rotated_refresh)) => {
+                let effective_refresh = rotated_refresh.or(Some(rt));
+                *self.oauth_token.write().await = Some(new_access.clone());
+                *self.oauth_refresh_token.write().await = effective_refresh.clone();
+                self.notify_tokens_refreshed(new_access.clone(), effective_refresh)
+                    .await;
+                Ok(new_access)
+            }
+            Err(RefreshAttemptError::Rejected(msg)) => {
+                // Single-use refresh token was rejected/expired — clear it so we don't loop.
+                *self.oauth_refresh_token.write().await = None;
+                Err(msg)
+            }
+            Err(RefreshAttemptError::Transient(msg)) => Err(msg),
+        }
+    }
+
+    async fn fetch_me_with_token(&self, token: &str) -> Result<User, (Option<StatusCode>, String)> {
+        let cid = self
+            .get_or_fetch_client_id()
+            .await
+            .map_err(|e| (None, e))?;
+        let url = format!("{SC_API_V2}/me");
+        let val = match self
+            .send_json_with_cid_and_token::<serde_json::Value>(
+                Method::GET,
+                &url,
+                &cid,
+                Some(token),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err((Some(StatusCode::UNAUTHORIZED), first_err)),
+                };
+                self.send_json_with_cid_and_token::<serde_json::Value>(
+                    Method::GET,
+                    &url,
+                    &new_cid,
+                    Some(token),
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        map_me_value(&val).map_err(|e| (None, e))
+    }
+
+    /// Verifies the currently stored `oauth_token` (or refreshes it via `oauth_refresh_token`
+    /// if expired/missing) against `api-v2.soundcloud.com/me` and returns the user profile.
+    pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
+        self.ensure_fresh_oauth_token().await;
+        let tok = match self.oauth_token_value().await {
+            Some(t) => t,
+            None if self.has_refresh_token().await => self.refresh_web_session(None).await?,
+            None => return Err("Missing oauth_token".to_string()),
+        };
+
+        match self.fetch_me_with_token(&tok).await {
+            Ok(user) => {
+                self.set_user_id(Some(user.id)).await;
+                self.set_analytics_id(user.analytics_id.clone()).await;
+                Ok(user)
+            }
+            Err((Some(StatusCode::UNAUTHORIZED), first_err)) if self.has_refresh_token().await => {
+                let refreshed = self
+                    .refresh_web_session(Some(&tok))
+                    .await
+                    .map_err(|_| first_err)?;
+                let user = self
+                    .fetch_me_with_token(&refreshed)
+                    .await
+                    .map_err(|(_, e)| e)?;
+                self.set_user_id(Some(user.id)).await;
+                self.set_analytics_id(user.analytics_id.clone()).await;
+                Ok(user)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// Verifies candidate SoundCloud cookies (`oauth_token` and/or `oauth_refresh_token`)
+    /// against `api-v2.soundcloud.com/me` WITHOUT overwriting the active session unless
+    /// SoundCloud accepts them. If `oauth_token` is expired or omitted while a valid
+    /// `oauth_refresh_token` is provided, automatically exchanges it for a fresh session.
+    pub async fn verify_candidate_tokens(
+        &self,
+        candidate_token: Option<&str>,
+        candidate_refresh: Option<&str>,
+    ) -> Result<(User, String, Option<String>), String> {
+        let clean_tok = candidate_token.and_then(normalize_oauth_token);
+        let clean_refresh = candidate_refresh.and_then(normalize_oauth_token);
+        if clean_tok.is_none() && clean_refresh.is_none() {
+            return Err("Invalid oauth_token format".to_string());
+        }
+
+        let (user, final_tok, final_refresh) = match (clean_tok, clean_refresh) {
+            (Some(tok), refresh_opt) => match self.fetch_me_with_token(&tok).await {
+                Ok(user) => (user, tok, refresh_opt),
+                Err((Some(StatusCode::UNAUTHORIZED), first_err)) => {
+                    if let Some(rt) = refresh_opt {
+                        let (new_tok, rotated_rt) = self
+                            .refresh_token_pair_once(Some(&tok), &rt)
+                            .await
+                            .map_err(|_| first_err)?;
+                        let user = self
+                            .fetch_me_with_token(&new_tok)
+                            .await
+                            .map_err(|(_, e)| e)?;
+                        (user, new_tok, rotated_rt.or(Some(rt)))
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+                Err((_, err)) => return Err(err),
+            },
+            (None, Some(rt)) => {
+                let (new_tok, rotated_rt) = self
+                    .refresh_token_pair_once(None, &rt)
+                    .await
+                    .map_err(|e| match e {
+                        RefreshAttemptError::Rejected(m) | RefreshAttemptError::Transient(m) => m,
+                    })?;
+                let user = self
+                    .fetch_me_with_token(&new_tok)
+                    .await
+                    .map_err(|(_, e)| e)?;
+                (user, new_tok, rotated_rt.or(Some(rt)))
+            }
+            (None, None) => unreachable!(),
+        };
+
+        self.set_oauth_token(Some(final_tok.clone())).await;
+        self.set_oauth_refresh_token(final_refresh.clone()).await;
+        self.set_user_id(Some(user.id)).await;
+        self.set_analytics_id(user.analytics_id.clone()).await;
+        Ok((user, final_tok, final_refresh))
     }
 }
 
@@ -292,11 +753,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_jwt_claims_for_client_id_and_exp() {
+        // {"client_id":"WebClientId123456","exp":1900000000}
+        let token = "eyJhbGciOiJSUzI1NiJ9.eyJjbGllbnRfaWQiOiJXZWJDbGllbnRJZDEyMzQ1NiIsImV4cCI6MTkwMDAwMDAwMH0.sig";
+        let claims = parse_jwt_claims(token).expect("JWT claims");
+        assert_eq!(claims.client_id.as_deref(), Some("WebClientId123456"));
+        assert_eq!(claims.exp, Some(1_900_000_000));
+        assert!(!is_jwt_expiring_soon(token, 120));
+
+        // {"exp":1000}
+        let expired = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjEwMDB9.sig";
+        assert!(is_jwt_expiring_soon(expired, 120));
+
+        // Non-JWT classic token returns None.
+        assert_eq!(parse_jwt_claims("2-298612-102030-ClassicToken"), None);
+    }
+
+    #[test]
+    fn extracts_tokens_from_set_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            "oauth_token=eyJhbGciOiJSUzI1NiJ9.payload.sig; Path=/; Secure".parse().unwrap(),
+        );
+        headers.append(
+            SET_COOKIE,
+            "oauth_refresh_token=rt_rotated_999888777; Path=/; HttpOnly; Secure"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            extract_set_cookie_value(&headers, "oauth_token").as_deref(),
+            Some("eyJhbGciOiJSUzI1NiJ9.payload.sig")
+        );
+        assert_eq!(
+            extract_set_cookie_value(&headers, "oauth_refresh_token").as_deref(),
+            Some("rt_rotated_999888777")
+        );
+        assert_eq!(extract_set_cookie_value(&headers, "missing"), None);
+    }
+
+    #[test]
     fn extracts_client_id_from_sc_hydration() {
         let html = r#"<script>window.__sc_version="1797597402";window.__sc_hydration = [{"hydratable":"anonymousId","data":"224827-239464-263414-567216"},{"hydratable":"apiClient","data":{"id":"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6","isConsumer":true}}];</script>"#;
         assert_eq!(
             extract_client_id_from_hydration(html).as_deref(),
             Some("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6")
+        );
+        assert_eq!(
+            extract_app_version_from_html(html).as_deref(),
+            Some("1797597402")
+        );
+        assert_eq!(
+            extract_anonymous_id_from_hydration(html).as_deref(),
+            Some("224827-239464-263414-567216")
         );
     }
 

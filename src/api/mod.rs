@@ -3,23 +3,19 @@ pub mod catalog;
 pub mod feed;
 pub mod history;
 pub mod hls_crypto;
-pub mod oauth_login;
-pub mod oauth_stream;
 pub mod recommendations;
 pub mod stream;
 pub mod updates;
 pub mod users;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use tokio::sync::{Mutex, RwLock};
-
-use crate::config::{normalize_oauth_api_host, normalize_session_id};
 
 /// Deserializes either a missing field OR an explicit JSON `null` as `T::default()`.
 /// Prevents `serde` from failing when SoundCloud `api-v2` returns `"tracks": null`
@@ -32,52 +28,50 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+use crate::config::normalize_oauth_token;
+
 pub const SC_BASE_URL: &str = "https://soundcloud.com";
 pub const SC_API_V2: &str = "https://api-v2.soundcloud.com";
-pub const MOTLY_AUTH_API_HOST: &str = "https://motlysuana.org";
-pub const FALLBACK_OAUTH_API_HOSTS: &[&str] = &[
-    "https://api.scdinternal.site",
-    "https://api.scnative.space",
-];
 pub const SC_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CLIENT_ID_MIN_REFRESH: Duration = Duration::from_secs(30);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const JWT_PROACTIVE_REFRESH_LEAD_SECS: u64 = 120;
+pub(crate) const DEFAULT_SC_APP_VERSION: &str = "1797597402";
 
-/// Resolves the strict OAuth gateway host list for an active session so credentials issued
-/// by one gateway (e.g. `motlysuana.org` or self-hosted) are NEVER sent to another.
-pub fn resolve_session_hosts(pinned_host: Option<&str>) -> Vec<String> {
-    match pinned_host.and_then(normalize_oauth_api_host) {
-        Some(h) if h == "https://api.scnative.space" => vec![
-            "https://api.scnative.space".to_string(),
-            "https://api.scdinternal.site".to_string(),
-        ],
-        Some(h) if h == "https://api.scdinternal.site" => vec![
-            "https://api.scdinternal.site".to_string(),
-            "https://api.scnative.space".to_string(),
-        ],
-        Some(h) => vec![h],
-        None => vec![MOTLY_AUTH_API_HOST.to_string()],
-    }
+pub type TokensRefreshedCallback = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+
+struct SessionState {
+    id: String,
+    last_active: Instant,
 }
 
-/// SoundCloud API client authenticated exclusively via durable OAuth 2.1 + PKCE gateway
-/// sessions (`oauth_session_id` via `motlysuana.org`, fallback, or self-hosted gateway),
-/// with public `api-v2` access (`client_id`) for unauthenticated search/profiles/stations.
+/// Direct SoundCloud API v2 client authenticated with the user's browser `oauth_token`
+/// and optional `oauth_refresh_token` for seamless automatic session renewal.
 #[derive(Clone)]
 pub struct SoundCloudClient {
     pub(crate) http: Client,
     pub(crate) media_http: Client,
-    pub(crate) no_redirect_http: Arc<OnceLock<Client>>,
-    pub(crate) oauth_session_id: Arc<RwLock<Option<String>>>,
-    pub(crate) oauth_api_host: Arc<RwLock<Option<String>>>,
+    pub(crate) oauth_token: Arc<RwLock<Option<String>>>,
+    pub(crate) oauth_refresh_token: Arc<RwLock<Option<String>>>,
     pub(crate) client_id: Arc<RwLock<Option<String>>>,
     pub(crate) user_id: Arc<RwLock<Option<u64>>>,
+    pub(crate) analytics_id: Arc<RwLock<Option<String>>>,
+    pub(crate) app_version: Arc<RwLock<String>>,
+    pub(crate) anonymous_id: Arc<RwLock<String>>,
+    session: Arc<Mutex<SessionState>>,
     pub(crate) refresh_gate: Arc<Mutex<Option<Instant>>>,
+    token_refresh_gate: Arc<Mutex<()>>,
+    on_tokens_refreshed: Arc<std::sync::RwLock<Option<TokensRefreshedCallback>>>,
 }
 
 impl SoundCloudClient {
-    pub fn new(client_id: Option<String>) -> Result<Self, String> {
+    pub fn new(
+        oauth_token: Option<String>,
+        oauth_refresh_token: Option<String>,
+        client_id: Option<String>,
+    ) -> Result<Self, String> {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
         default_headers.insert(
@@ -111,6 +105,10 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build media HTTP client: {e}"))?;
 
+        let clean_token = oauth_token.as_deref().and_then(normalize_oauth_token);
+        let clean_refresh = oauth_refresh_token
+            .as_deref()
+            .and_then(normalize_oauth_token);
         let clean_cid = client_id
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
@@ -118,28 +116,20 @@ impl SoundCloudClient {
         Ok(Self {
             http,
             media_http,
-            no_redirect_http: Arc::new(OnceLock::new()),
-            oauth_session_id: Arc::new(RwLock::new(None)),
-            oauth_api_host: Arc::new(RwLock::new(None)),
+            oauth_token: Arc::new(RwLock::new(clean_token)),
+            oauth_refresh_token: Arc::new(RwLock::new(clean_refresh)),
             client_id: Arc::new(RwLock::new(clean_cid)),
             user_id: Arc::new(RwLock::new(None)),
+            analytics_id: Arc::new(RwLock::new(None)),
+            app_version: Arc::new(RwLock::new(DEFAULT_SC_APP_VERSION.to_string())),
+            anonymous_id: Arc::new(RwLock::new(history::generate_anonymous_id())),
+            session: Arc::new(Mutex::new(SessionState {
+                id: history::generate_uuid_v4_upper(),
+                last_active: Instant::now(),
+            })),
             refresh_gate: Arc::new(Mutex::new(None)),
-        })
-    }
-
-    pub(crate) fn no_redirect_http_ref(&self) -> &Client {
-        self.no_redirect_http.get_or_init(|| {
-            let mut headers = HeaderMap::new();
-            headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
-            headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-            Client::builder()
-                .default_headers(headers)
-                .redirect(reqwest::redirect::Policy::none())
-                .tcp_nodelay(true)
-                .connect_timeout(Duration::from_secs(6))
-                .read_timeout(Duration::from_secs(12))
-                .build()
-                .expect("Failed to build no-redirect HTTP client")
+            token_refresh_gate: Arc::new(Mutex::new(())),
+            on_tokens_refreshed: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -147,48 +137,61 @@ impl SoundCloudClient {
         self.http.clone()
     }
 
-    pub async fn set_oauth_session_id(&self, session_id: Option<String>) {
-        let clean = session_id.as_deref().and_then(normalize_session_id);
-        let is_none = clean.is_none();
-        *self.oauth_session_id.write().await = clean;
-        if is_none {
-            *self.user_id.write().await = None;
+    #[allow(dead_code)]
+    pub fn media_http_client(&self) -> Client {
+        self.media_http.clone()
+    }
+
+    pub fn set_on_tokens_refreshed(&self, cb: Option<TokensRefreshedCallback>) {
+        if let Ok(mut guard) = self.on_tokens_refreshed.write() {
+            *guard = cb;
         }
     }
 
-    pub async fn set_oauth_api_host(&self, host: Option<String>) {
-        let clean = host.as_deref().and_then(normalize_oauth_api_host);
-        *self.oauth_api_host.write().await = clean;
-    }
-
-    pub(crate) async fn active_oauth_hosts(&self) -> Vec<String> {
-        let guard = self.oauth_api_host.read().await;
-        resolve_session_hosts(guard.as_deref())
-    }
-
-    /// Best-effort server-side session revocation (`POST /auth/logout` on the pinned OAuth gateway).
-    pub async fn logout_remote_session(
-        http: Client,
-        session_id: String,
-        pinned_host: Option<String>,
+    pub(crate) async fn notify_tokens_refreshed(
+        &self,
+        oauth_token: String,
+        oauth_refresh_token: Option<String>,
     ) {
-        for host in resolve_session_hosts(pinned_host.as_deref()) {
-            let url = format!("{host}/auth/logout");
-            match http
-                .post(&url)
-                .header("x-session-id", &session_id)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
-                Ok(resp)
-                    if resp.status().is_success()
-                        || resp.status() == StatusCode::UNAUTHORIZED
-                        || resp.status() == StatusCode::NOT_FOUND =>
-                {
-                    break;
-                }
-                _ => {}
+        let cb = self
+            .on_tokens_refreshed
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(oauth_token, oauth_refresh_token);
+        }
+    }
+
+    pub async fn set_oauth_token(&self, token: Option<String>) {
+        let clean = token.as_deref().and_then(normalize_oauth_token);
+        let is_none = clean.is_none();
+        *self.oauth_token.write().await = clean;
+        if is_none {
+            *self.user_id.write().await = None;
+            *self.analytics_id.write().await = None;
+        }
+    }
+
+    pub async fn set_oauth_refresh_token(&self, refresh_token: Option<String>) {
+        let clean = refresh_token.as_deref().and_then(normalize_oauth_token);
+        *self.oauth_refresh_token.write().await = clean;
+    }
+
+    pub async fn has_refresh_token(&self) -> bool {
+        self.oauth_refresh_token.read().await.is_some()
+    }
+
+    /// Proactively refreshes an expiring JWT `oauth_token` right before an API call when an
+    /// `oauth_refresh_token` is available (zero background timers).
+    pub(crate) async fn ensure_fresh_oauth_token(&self) {
+        if !self.has_refresh_token().await {
+            return;
+        }
+        let tok = self.oauth_token.read().await.clone();
+        if let Some(t) = tok {
+            if auth::is_jwt_expiring_soon(&t, JWT_PROACTIVE_REFRESH_LEAD_SECS) {
+                let _ = self.refresh_web_session(Some(&t)).await;
             }
         }
     }
@@ -197,135 +200,49 @@ impl SoundCloudClient {
         *self.user_id.write().await = id;
     }
 
+    pub async fn set_analytics_id(&self, id: Option<String>) {
+        *self.analytics_id.write().await = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub(crate) async fn current_app_version(&self) -> String {
+        self.app_version.read().await.clone()
+    }
+
+    pub(crate) async fn current_anonymous_id(&self) -> String {
+        self.anonymous_id.read().await.clone()
+    }
+
+    pub(crate) async fn current_analytics_id(&self) -> Option<String> {
+        self.analytics_id.read().await.clone()
+    }
+
     pub(crate) async fn current_user_id(&self) -> Option<u64> {
         *self.user_id.read().await
+    }
+
+    /// Returns the active SoundCloud session UUID, rolling over after 30 minutes of inactivity.
+    pub(crate) async fn current_session_id(&self) -> String {
+        let mut s = self.session.lock().await;
+        if s.last_active.elapsed() > SESSION_IDLE_TIMEOUT {
+            s.id = history::generate_uuid_v4_upper();
+        }
+        s.last_active = Instant::now();
+        s.id.clone()
     }
 
     pub async fn current_client_id(&self) -> Option<String> {
         self.client_id.read().await.clone()
     }
 
-    pub async fn current_oauth_session_id(&self) -> Option<String> {
-        self.oauth_session_id.read().await.clone()
+    pub async fn has_direct_token(&self) -> bool {
+        self.oauth_token.read().await.is_some()
     }
 
-    pub async fn has_oauth_session(&self) -> bool {
-        self.oauth_session_id.read().await.is_some()
-    }
 
-    /// Sends an authenticated request to the active OAuth 2.1 gateway (`x-session-id`).
-    pub(crate) async fn gateway_request_json<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<T, String> {
-        let sid = self
-            .current_oauth_session_id()
-            .await
-            .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let hosts = self.active_oauth_hosts().await;
-        let mut last_err = "OAuth gateway unreachable".to_string();
-
-        for host in hosts {
-            let url = format!("{host}{path}");
-            let mut req = self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(15));
-            if let Some(ref payload) = body {
-                req = req.header(CONTENT_TYPE, "application/json").json(payload);
-            }
-            match req.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        let text = resp
-                            .text()
-                            .await
-                            .map_err(|e| format!("Failed to read gateway body: {e}"))?;
-                        return serde_json::from_str::<T>(&text)
-                            .map_err(|e| format!("Gateway JSON decode error: {e}"));
-                    }
-                    let err_body = resp.text().await.unwrap_or_default();
-                    let snippet: String = err_body.trim().chars().take(160).collect();
-                    last_err = if snippet.is_empty() {
-                        format!("HTTP {status}")
-                    } else {
-                        format!("HTTP {status}: {snippet}")
-                    };
-                    if matches!(
-                        status,
-                        StatusCode::UNAUTHORIZED
-                            | StatusCode::FORBIDDEN
-                            | StatusCode::NOT_FOUND
-                            | StatusCode::BAD_REQUEST
-                            | StatusCode::TOO_MANY_REQUESTS
-                    ) {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("Network error: {e}");
-                }
-            }
-        }
-        Err(last_err)
-    }
-
-    /// Sends an authenticated empty-response request (`2xx`) to the active OAuth 2.1 gateway.
-    pub(crate) async fn gateway_send_empty(
-        &self,
-        method: Method,
-        path: &str,
-    ) -> Result<(), String> {
-        let sid = self
-            .current_oauth_session_id()
-            .await
-            .ok_or_else(|| "Missing OAuth session".to_string())?;
-        let hosts = self.active_oauth_hosts().await;
-        let mut last_err = "OAuth gateway unreachable".to_string();
-
-        for host in hosts {
-            let url = format!("{host}{path}");
-            match self
-                .http
-                .request(method.clone(), &url)
-                .header("x-session-id", &sid)
-                .timeout(Duration::from_secs(12))
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        return Ok(());
-                    }
-                    let err_body = resp.text().await.unwrap_or_default();
-                    let snippet: String = err_body.trim().chars().take(160).collect();
-                    last_err = if snippet.is_empty() {
-                        format!("HTTP {status}")
-                    } else {
-                        format!("HTTP {status}: {snippet}")
-                    };
-                    if matches!(
-                        status,
-                        StatusCode::UNAUTHORIZED
-                            | StatusCode::FORBIDDEN
-                            | StatusCode::NOT_FOUND
-                            | StatusCode::BAD_REQUEST
-                            | StatusCode::TOO_MANY_REQUESTS
-                    ) {
-                        return Err(last_err);
-                    }
-                }
-                Err(e) => {
-                    last_err = format!("Network error: {e}");
-                }
-            }
-        }
-        Err(last_err)
+    pub(crate) async fn oauth_token_value(&self) -> Option<String> {
+        self.oauth_token.read().await.clone()
     }
 
     pub(crate) async fn get_or_fetch_client_id(&self) -> Result<String, String> {
@@ -351,29 +268,214 @@ impl SoundCloudClient {
         }
         let boot = auth::scrape_client_bootstrap(&self.http).await?;
         *self.client_id.write().await = Some(boot.client_id.clone());
+        if let Some(ver) = boot.app_version {
+            *self.app_version.write().await = ver;
+        }
+        if let Some(anon) = boot.anonymous_id {
+            *self.anonymous_id.write().await = anon;
+        }
         *gate = Some(Instant::now());
         Ok(boot.client_id)
     }
 
-    /// Sends a public SoundCloud `api-v2` JSON request (`client_id`) and refreshes
-    /// `client_id` once if SoundCloud rejects a stale `client_id` with 401/403.
+    /// Sends an authenticated SoundCloud API request and automatically refreshes the
+    /// web session (`oauth_refresh_token`) or `client_id` once if rejected with 401/403.
     pub(crate) async fn api_request_json<T: DeserializeOwned>(
         &self,
         method: Method,
         url_without_cid: &str,
     ) -> Result<T, String> {
+        self.ensure_fresh_oauth_token().await;
         let cid = self.get_or_fetch_client_id().await?;
+        let used_tok = self.oauth_token_value().await;
         match self
             .send_json_with_cid::<T>(method.clone(), url_without_cid, &cid)
             .await
         {
             Ok(val) => Ok(val),
-            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
+            Err((Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)), first_err)) => {
+                if status == StatusCode::UNAUTHORIZED
+                    && self.has_refresh_token().await
+                    && self.refresh_web_session(used_tok.as_deref()).await.is_ok()
+                {
+                    if let Ok(val) = self
+                        .send_json_with_cid::<T>(method.clone(), url_without_cid, &cid)
+                        .await
+                    {
+                        return Ok(val);
+                    }
+                }
                 let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
                     Ok(id) if id != cid => id,
                     _ => return Err(first_err),
                 };
                 self.send_json_with_cid::<T>(method, url_without_cid, &new_cid)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// Sends an authenticated SoundCloud API request with a JSON body and refreshes
+    /// the web session (`oauth_refresh_token`) or `client_id` once if rejected with 401/403.
+    pub(crate) async fn api_request_json_with_body<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url_without_cid: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, String> {
+        self.ensure_fresh_oauth_token().await;
+        let cid = self.get_or_fetch_client_id().await?;
+        let used_tok = self.oauth_token_value().await;
+        match self
+            .send_json_body_with_cid::<T>(method.clone(), url_without_cid, &cid, body)
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err((Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)), first_err)) => {
+                if status == StatusCode::UNAUTHORIZED
+                    && self.has_refresh_token().await
+                    && self.refresh_web_session(used_tok.as_deref()).await.is_ok()
+                {
+                    if let Ok(val) = self
+                        .send_json_body_with_cid::<T>(method.clone(), url_without_cid, &cid, body)
+                        .await
+                    {
+                        return Ok(val);
+                    }
+                }
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_json_body_with_cid::<T>(method, url_without_cid, &new_cid, body)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    pub(crate) async fn api_send_empty(
+        &self,
+        method: Method,
+        url_without_cid: &str,
+    ) -> Result<(), String> {
+        self.ensure_fresh_oauth_token().await;
+        let cid = self.get_or_fetch_client_id().await?;
+        let used_tok = self.oauth_token_value().await;
+        match self
+            .send_empty_with_cid(method.clone(), url_without_cid, &cid)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err((Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)), first_err)) => {
+                if status == StatusCode::UNAUTHORIZED
+                    && self.has_refresh_token().await
+                    && self.refresh_web_session(used_tok.as_deref()).await.is_ok()
+                {
+                    if self
+                        .send_empty_with_cid(method.clone(), url_without_cid, &cid)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_empty_with_cid(method, url_without_cid, &new_cid)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// Sends an authenticated JSON request expecting any 2xx response (`200`, `201`, `204`),
+    /// refreshing the web session or `client_id` once if rejected with 401/403.
+    pub(crate) async fn api_post_json_empty(
+        &self,
+        url_without_cid: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), String> {
+        self.ensure_fresh_oauth_token().await;
+        let cid = self.get_or_fetch_client_id().await?;
+        let used_tok = self.oauth_token_value().await;
+        match self
+            .send_json_body_empty_with_cid(Method::POST, url_without_cid, &cid, body)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err((Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)), first_err)) => {
+                if status == StatusCode::UNAUTHORIZED
+                    && self.has_refresh_token().await
+                    && self.refresh_web_session(used_tok.as_deref()).await.is_ok()
+                {
+                    if self
+                        .send_json_body_empty_with_cid(Method::POST, url_without_cid, &cid, body)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_json_body_empty_with_cid(Method::POST, url_without_cid, &new_cid, body)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// Sends a `text/plain;charset=UTF-8` POST body (SoundCloud EventGateway wire format),
+    /// refreshing the web session or `client_id` once if rejected with 401/403.
+    pub(crate) async fn api_post_text_empty(
+        &self,
+        url_without_cid: &str,
+        body: &str,
+        send_auth_header: bool,
+    ) -> Result<(), String> {
+        if send_auth_header {
+            self.ensure_fresh_oauth_token().await;
+        }
+        let cid = self.get_or_fetch_client_id().await?;
+        let used_tok = if send_auth_header {
+            self.oauth_token_value().await
+        } else {
+            None
+        };
+        match self
+            .send_text_body_empty_with_cid(url_without_cid, &cid, body, send_auth_header)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err((Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)), first_err)) => {
+                if send_auth_header
+                    && status == StatusCode::UNAUTHORIZED
+                    && self.has_refresh_token().await
+                    && self.refresh_web_session(used_tok.as_deref()).await.is_ok()
+                {
+                    if self
+                        .send_text_body_empty_with_cid(url_without_cid, &cid, body, true)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_text_body_empty_with_cid(url_without_cid, &new_cid, body, send_auth_header)
                     .await
                     .map_err(|(_, e)| e)
             }
@@ -387,10 +489,25 @@ impl SoundCloudClient {
         url: &str,
         cid: &str,
     ) -> Result<T, (Option<StatusCode>, String)> {
+        let tok = self.oauth_token.read().await.clone();
+        self.send_json_with_cid_and_token(method, url, cid, tok.as_deref())
+            .await
+    }
+
+    pub(crate) async fn send_json_with_cid_and_token<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+        token: Option<&str>,
+    ) -> Result<T, (Option<StatusCode>, String)> {
         let full_url = append_client_id(url, cid);
-        let resp = self
-            .http
-            .request(method, &full_url)
+        let mut req = self.http.request(method, &full_url);
+        if let Some(tok) = token {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+
+        let resp = req
             .send()
             .await
             .map_err(|e| (None, format!("Network error: {e}")))?;
@@ -417,6 +534,154 @@ impl SoundCloudClient {
                 (Some(status), format!("JSON decode error: {e}"))
             }
         })
+    }
+
+    async fn send_json_body_with_cid<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, (Option<StatusCode>, String)> {
+        let full_url = append_client_id(url, cid);
+        let mut req = self
+            .http
+            .request(method, &full_url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(body);
+        if let Some(tok) = self.oauth_token.read().await.as_deref() {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (None, format!("Network error: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = if text.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let snippet: String = text.trim().chars().take(160).collect();
+                format!("HTTP {status}: {snippet}")
+            };
+            return Err((Some(status), detail));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| (Some(status), format!("Failed to read response body: {e}")))?;
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            let preview: String = text.trim().chars().take(120).collect();
+            if preview.is_empty() {
+                (Some(status), format!("JSON decode error: {e} (empty body)"))
+            } else {
+                (Some(status), format!("JSON decode error: {e}"))
+            }
+        })
+    }
+
+    async fn send_empty_with_cid(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+    ) -> Result<(), (Option<StatusCode>, String)> {
+        let full_url = append_client_id(url, cid);
+        let mut req = self.http.request(method, &full_url);
+        if let Some(tok) = self.oauth_token.read().await.as_deref() {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (None, format!("Network error: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = if text.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let snippet: String = text.trim().chars().take(160).collect();
+                format!("HTTP {status}: {snippet}")
+            };
+            return Err((Some(status), detail));
+        }
+        Ok(())
+    }
+
+    async fn send_json_body_empty_with_cid(
+        &self,
+        method: Method,
+        url: &str,
+        cid: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), (Option<StatusCode>, String)> {
+        let full_url = append_client_id(url, cid);
+        let mut req = self
+            .http
+            .request(method, &full_url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(body);
+        if let Some(tok) = self.oauth_token.read().await.as_deref() {
+            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (None, format!("Network error: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = if text.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let snippet: String = text.trim().chars().take(160).collect();
+                format!("HTTP {status}: {snippet}")
+            };
+            return Err((Some(status), detail));
+        }
+        Ok(())
+    }
+
+    async fn send_text_body_empty_with_cid(
+        &self,
+        url: &str,
+        cid: &str,
+        body: &str,
+        send_auth_header: bool,
+    ) -> Result<(), (Option<StatusCode>, String)> {
+        let full_url = append_client_id(url, cid);
+        let mut req = self
+            .http
+            .post(&full_url)
+            .header(CONTENT_TYPE, "text/plain;charset=UTF-8")
+            .body(body.to_string());
+        if send_auth_header {
+            if let Some(tok) = self.oauth_token.read().await.as_deref() {
+                req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
+            }
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (None, format!("Network error: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = if text.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                let snippet: String = text.trim().chars().take(160).collect();
+                format!("HTTP {status}: {snippet}")
+            };
+            return Err((Some(status), detail));
+        }
+        Ok(())
     }
 }
 

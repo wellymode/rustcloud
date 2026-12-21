@@ -210,11 +210,9 @@ impl SoundCloudClient {
         let is_following = if let Some(my_id) = *self.user_id.read().await {
             if my_id == user_id {
                 false
-            } else if self.has_oauth_session().await {
-                let path = format!(
-                    "/users/soundcloud%3Ausers%3A{my_id}/followings/soundcloud%3Ausers%3A{user_id}"
-                );
-                self.gateway_send_empty(Method::GET, &path).await.is_ok()
+            } else if self.has_direct_token().await {
+                let f_url = format!("{SC_API_V2}/users/{my_id}/followings/{user_id}");
+                self.api_send_empty(Method::GET, &f_url).await.is_ok()
             } else {
                 false
             }
@@ -311,16 +309,16 @@ impl SoundCloudClient {
 
     pub async fn set_user_followed(
         &self,
-        _my_user_id: u64,
+        my_user_id: u64,
         target_user_id: u64,
         follow: bool,
     ) -> Result<(), String> {
-        if !self.has_oauth_session().await {
+        if !self.has_direct_token().await {
             return Err("Sign in required to follow creators".to_string());
         }
         let method = if follow { Method::PUT } else { Method::DELETE };
-        let path = format!("/me/followings/soundcloud%3Ausers%3A{target_user_id}");
-        self.gateway_send_empty(method, &path).await
+        let url = format!("{SC_API_V2}/users/{my_user_id}/followings/{target_user_id}");
+        self.api_send_empty(method, &url).await
     }
 }
 
