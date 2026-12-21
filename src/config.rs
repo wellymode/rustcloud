@@ -51,6 +51,10 @@ pub enum DownloadFormatPreference {
 #[serde(default)]
 pub struct AppConfig {
     pub oauth_token: Option<String>,
+    pub oauth_session_id: Option<String>,
+    pub oauth_api_host: Option<String>,
+    pub custom_oauth_api_host: Option<String>,
+    pub web_discover_token: Option<String>,
     pub client_id: Option<String>,
     pub volume: f32,
     pub prefer_hq: bool,
@@ -86,6 +90,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             oauth_token: None,
+            oauth_session_id: None,
+            oauth_api_host: None,
+            custom_oauth_api_host: None,
+            web_discover_token: None,
             client_id: None,
             volume: DEFAULT_VOLUME,
             prefer_hq: true,
@@ -239,6 +247,52 @@ pub fn normalize_oauth_token(raw: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+pub fn normalize_session_id(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.len() < 8 || cleaned.len() > 512 {
+        return None;
+    }
+    if cleaned.eq_ignore_ascii_case("undefined") || cleaned.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\''))
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// Validates and canonicalizes an HTTPS OAuth gateway base URL (no trailing slash, no query/fragment).
+pub fn normalize_oauth_api_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let is_localhost = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"));
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_localhost) {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let mut origin = format!("{}://{}", parsed.scheme(), host.to_ascii_lowercase());
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() && path != "/" {
+        origin.push_str(path);
+    }
+    Some(origin)
+}
+
 /// Resolves config file path and audio cache directory (supports portable `config.json` beside `.exe`).
 pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
     if let Ok(exe_path) = std::env::current_exe() {
@@ -312,6 +366,24 @@ impl AppConfig {
             normalize_oauth_token,
             &mut needs_dpapi_migration,
         );
+        cfg.oauth_session_id = unprotect_optional_secret(
+            cfg.oauth_session_id.take(),
+            normalize_session_id,
+            &mut needs_dpapi_migration,
+        );
+        cfg.web_discover_token = unprotect_optional_secret(
+            cfg.web_discover_token.take(),
+            normalize_oauth_token,
+            &mut needs_dpapi_migration,
+        );
+        cfg.oauth_api_host = cfg
+            .oauth_api_host
+            .as_deref()
+            .and_then(normalize_oauth_api_host);
+        cfg.custom_oauth_api_host = cfg
+            .custom_oauth_api_host
+            .as_deref()
+            .and_then(normalize_oauth_api_host);
         cfg.volume = cfg.volume.clamp(0.0, 1.0);
         cfg.playback_speed = cfg.playback_speed.clamp(0.5, 2.0);
         cfg.window_opacity = if cfg.window_opacity.is_finite() {
@@ -344,6 +416,8 @@ impl AppConfig {
         }
         let mut persisted = self.clone();
         protect_optional_secret(&mut persisted.oauth_token)?;
+        protect_optional_secret(&mut persisted.oauth_session_id)?;
+        protect_optional_secret(&mut persisted.web_discover_token)?;
 
         let json = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -446,6 +520,28 @@ mod tests {
         assert_eq!(
             normalize_oauth_token("OAuth 2-298612-102030-ValidToken99").as_deref(),
             Some("2-298612-102030-ValidToken99")
+        );
+    }
+
+    #[test]
+    fn normalize_oauth_api_host_and_session_id_validate_strictly() {
+        assert_eq!(
+            normalize_oauth_api_host("https://MotlySuana.org/").as_deref(),
+            Some("https://motlysuana.org")
+        );
+        assert_eq!(
+            normalize_oauth_api_host("http://127.0.0.1:8080/").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(normalize_oauth_api_host("http://evil.example"), None);
+        assert_eq!(normalize_oauth_api_host("https://user:pass@motlysuana.org"), None);
+        assert_eq!(normalize_oauth_api_host("https://motlysuana.org/?x=1"), None);
+
+        assert_eq!(normalize_session_id("undefined"), None);
+        assert_eq!(normalize_session_id("short"), None);
+        assert_eq!(
+            normalize_session_id("  sess_1234567890abcdef  ").as_deref(),
+            Some("sess_1234567890abcdef")
         );
     }
 }

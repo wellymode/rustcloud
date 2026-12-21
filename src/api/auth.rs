@@ -321,13 +321,75 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
 }
 
 impl SoundCloudClient {
-    /// Verifies the currently stored `oauth_token` against `api-v2.soundcloud.com/me`
+    /// Verifies either the direct `oauth_token` (`api-v2`) or the OAuth 2.1 gateway `session_id`
     /// and returns the authenticated user profile.
     pub async fn verify_token_and_fetch_me(&self) -> Result<User, String> {
-        let Some(tok) = self.oauth_token_value().await else {
-            return Err("Missing oauth_token".to_string());
+        if let Some(tok) = self.oauth_token_value().await {
+            return self.verify_candidate_token(&tok).await;
+        }
+
+        if let Some(sid) = self.current_oauth_session_id().await {
+            let mut last_err = "OAuth session expired".to_string();
+            for host in self.active_oauth_hosts().await {
+                match crate::api::oauth_login::fetch_gateway_me(&self.http, &host, &sid).await {
+                    Ok(user) => {
+                        self.set_user_id(Some(user.id)).await;
+                        self.set_analytics_id(user.analytics_id.clone()).await;
+                        return Ok(user);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if last_err.contains("401") {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Err(last_err);
+        }
+
+        Err("Missing oauth_token or OAuth session".to_string())
+    }
+
+    /// Validates an optional secondary `web_discover_token` against `api-v2.soundcloud.com/me`
+    /// without altering the primary OAuth gateway session.
+    pub async fn verify_web_discover_token(&self, candidate: &str) -> Result<String, String> {
+        let clean = crate::config::normalize_oauth_token(candidate)
+            .ok_or_else(|| "Invalid oauth_token format".to_string())?;
+        let cid = self.get_or_fetch_client_id().await?;
+        let url = format!("{SC_API_V2}/me");
+        let val = match self
+            .send_json_with_cid_and_token::<serde_json::Value>(
+                Method::GET,
+                &url,
+                &cid,
+                Some(&clean),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err((Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), first_err)) => {
+                let new_cid = match self.coalesced_refresh_client_id(Some(&cid)).await {
+                    Ok(id) if id != cid => id,
+                    _ => return Err(first_err),
+                };
+                self.send_json_with_cid_and_token::<serde_json::Value>(
+                    Method::GET,
+                    &url,
+                    &new_cid,
+                    Some(&clean),
+                )
+                .await
+                .map_err(|(_, e)| e)?
+            }
+            Err((_, err)) => return Err(err),
         };
-        self.verify_candidate_token(&tok).await
+        let user = map_me_value(&val)?;
+        if let Some(aid) = user.analytics_id {
+            self.set_analytics_id(Some(aid)).await;
+        }
+        self.set_web_discover_token(Some(clean.clone())).await;
+        Ok(clean)
     }
 
     /// Verifies a candidate `oauth_token` against `api-v2.soundcloud.com/me` WITHOUT

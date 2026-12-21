@@ -15,6 +15,19 @@ use crate::models::{FeedItem, FeedPage, Track};
 pub const FEED_PAGE_SIZE: usize = 30;
 pub const MAX_FEED_ITEMS: usize = 200;
 
+const FEED_CURSOR_PREFIX: &str = "gw_feed_page:";
+const FOLLOWINGS_CURSOR_PREFIX: &str = "gw_followings_page:";
+
+#[derive(Debug, Deserialize)]
+struct GatewayFeedPageResponse {
+    #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
+    collection: Vec<serde_json::Value>,
+    #[serde(default)]
+    page: usize,
+    #[serde(default)]
+    has_more: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct DirectStreamPageResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
@@ -206,9 +219,15 @@ pub fn append_dedup_capped(
 
 impl SoundCloudClient {
     /// Fetches one page of the signed-in user's Following Feed (uploads + reposts).
+    /// Supports both direct `oauth_token` (`api-v2/stream`) and OAuth 2.1 gateway
+    /// (`/me/feed/tracks` with automatic fallback to `/me/followings/tracks`).
     /// Strictly on-demand; never invoked from a background timer.
     pub async fn fetch_following_feed(&self, next_href: Option<&str>) -> Result<FeedPage, String> {
-        if !self.has_direct_token().await {
+        let has_direct = self.has_direct_token().await;
+        if !has_direct && self.has_oauth_session().await {
+            return self.fetch_following_feed_gateway(next_href).await;
+        }
+        if !has_direct {
             return Err("Sign in to view your Following feed".to_string());
         }
 
@@ -224,6 +243,68 @@ impl SoundCloudClient {
         Ok(FeedPage {
             items,
             next_href: resp.next_href,
+        })
+    }
+
+    async fn fetch_following_feed_gateway(
+        &self,
+        next_href: Option<&str>,
+    ) -> Result<FeedPage, String> {
+        let (use_followings_fallback, page) = match next_href {
+            Some(href) if href.starts_with(FOLLOWINGS_CURSOR_PREFIX) => (
+                true,
+                href.trim_start_matches(FOLLOWINGS_CURSOR_PREFIX)
+                    .parse::<usize>()
+                    .unwrap_or(0),
+            ),
+            Some(href) if href.starts_with(FEED_CURSOR_PREFIX) => (
+                false,
+                href.trim_start_matches(FEED_CURSOR_PREFIX)
+                    .parse::<usize>()
+                    .unwrap_or(0),
+            ),
+            _ => (false, 0),
+        };
+
+        let (resp, used_fallback) = if use_followings_fallback {
+            let path = format!("/me/followings/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+            let r: GatewayFeedPageResponse =
+                self.gateway_request_json(Method::GET, &path, None).await?;
+            (r, true)
+        } else {
+            let path = format!("/me/feed/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+            match self
+                .gateway_request_json::<GatewayFeedPageResponse>(Method::GET, &path, None)
+                .await
+            {
+                Ok(r) => (r, false),
+                Err(err) if page == 0 && err.contains("404") => {
+                    let fb_path =
+                        format!("/me/followings/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+                    let r: GatewayFeedPageResponse = self
+                        .gateway_request_json(Method::GET, &fb_path, None)
+                        .await?;
+                    (r, true)
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        let mut items = parse_feed_entries(resp.collection);
+        self.hydrate_feed_tracks(&mut items).await;
+        let next_cursor = if resp.has_more {
+            let prefix = if used_fallback {
+                FOLLOWINGS_CURSOR_PREFIX
+            } else {
+                FEED_CURSOR_PREFIX
+            };
+            Some(format!("{prefix}{}", resp.page + 1))
+        } else {
+            None
+        };
+        Ok(FeedPage {
+            items,
+            next_href: next_cursor,
         })
     }
 

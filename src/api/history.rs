@@ -210,6 +210,13 @@ impl PlayContext {
                 source: "system-playlist",
                 trigger: PlayTrigger::Manual,
             },
+            RecommendedPlaylistSource::TrackSeededMix { .. } => Self {
+                context_urn: None,
+                in_playlist: None,
+                playlist_position: None,
+                source: "homepage",
+                trigger: PlayTrigger::Manual,
+            },
         }
     }
 
@@ -563,10 +570,13 @@ struct TelemetryTrackDto {
 
 impl SoundCloudClient {
     async fn resolve_event_session(&self) -> Result<EventSessionContext, String> {
-        let auth_token = self
-            .oauth_token_value()
-            .await
-            .ok_or_else(|| "Missing oauth_token".to_string())?;
+        let auth_token = match self.oauth_token_value().await {
+            Some(tok) => tok,
+            None => self
+                .web_discover_token_value()
+                .await
+                .ok_or_else(|| "Missing oauth_token".to_string())?,
+        };
         let user_id = match self.current_user_id().await {
             Some(id) => id,
             None => self.verify_token_and_fetch_me().await?.id,
@@ -583,6 +593,33 @@ impl SoundCloudClient {
             analytics_id,
             app_version,
         })
+    }
+
+    /// Lightweight zero-audio-byte play report for OAuth 2.1 gateway sessions when playing
+    /// from local cache: sends `GET /tracks/soundcloud%3Atracks%3A{id}/stream?quality=sq`
+    /// with `no_redirect_http`, stopping immediately at the `302` redirect so SoundCloud still
+    /// logs the play toward the user's Listening History & recommendations.
+    async fn report_oauth_gateway_play(&self, track_id: u64) {
+        let Some(sid) = self.current_oauth_session_id().await else {
+            return;
+        };
+        for host in self.active_oauth_hosts().await {
+            let endpoint = format!(
+                "{host}/tracks/soundcloud%3Atracks%3A{track_id}/stream?quality=sq"
+            );
+            if let Ok(resp) = self
+                .no_redirect_http_ref()
+                .get(&endpoint)
+                .header("x-session-id", &sid)
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_redirection() || resp.status().is_success() {
+                    break;
+                }
+            }
+        }
     }
 
     /// Fetches fresh `track_authorization`, `track_owner`, and transcoding metadata for
@@ -651,7 +688,15 @@ impl SoundCloudClient {
         ctx: &PlayContext,
         prefer_hq: bool,
     ) -> Result<TrackPlaybackMeta, String> {
-        if !self.has_direct_token().await || initial_meta.track_id == 0 {
+        if initial_meta.track_id == 0 {
+            return Ok(initial_meta.clone());
+        }
+        let has_web_tok =
+            self.has_direct_token().await || self.has_web_discover_token().await;
+        if !has_web_tok {
+            if self.has_oauth_session().await {
+                self.report_oauth_gateway_play(initial_meta.track_id).await;
+            }
             return Ok(initial_meta.clone());
         }
 
@@ -677,11 +722,16 @@ impl SoundCloudClient {
             Err(e) => Err(format!("Failed to serialize play event: {e}")),
         };
 
-        // Step 2: Append track + optional context to `/me/play-history` even if step 1 failed.
-        let history_url =
-            format!("{SC_API_V2}/me/play-history?app_version={app_ver}&app_locale=en");
-        let history_body = build_play_history_body(&meta.track_urn, ctx.context_urn.as_deref());
-        let history_res = self.api_post_json_empty(&history_url, &history_body).await;
+        // Step 2: Append track + optional context to `/me/play-history` when direct token is active.
+        let history_res = if self.has_direct_token().await {
+            let history_url =
+                format!("{SC_API_V2}/me/play-history?app_version={app_ver}&app_locale=en");
+            let history_body =
+                build_play_history_body(&meta.track_urn, ctx.context_urn.as_deref());
+            self.api_post_json_empty(&history_url, &history_body).await
+        } else {
+            Ok(())
+        };
 
         match (eg_res, history_res) {
             (Ok(()), Ok(())) | (Ok(()), Err(_)) | (Err(_), Ok(())) => Ok(meta),
@@ -698,7 +748,9 @@ impl SoundCloudClient {
         playhead_ms: u64,
         pause_reason: Option<&str>,
     ) -> Result<(), String> {
-        if !self.has_direct_token().await || meta.track_id == 0 {
+        let has_web_tok =
+            self.has_direct_token().await || self.has_web_discover_token().await;
+        if !has_web_tok || meta.track_id == 0 {
             return Ok(());
         }
         let session = self.resolve_event_session().await?;

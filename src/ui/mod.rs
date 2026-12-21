@@ -90,6 +90,14 @@ pub struct RustCloudApp {
     pub user: Option<User>,
     pub auth_verifying: bool,
     pub token_input: String,
+    pub oauth_in_progress: bool,
+    pub oauth_pending_url: Option<String>,
+    pub oauth_pending_host: Option<String>,
+    oauth_cancel: Option<Arc<AtomicBool>>,
+    oauth_flow_gen: u64,
+    pub show_cookie_login: bool,
+    pub web_discover_input: String,
+    pub web_discover_verifying: bool,
 
     // Search
     pub search_mode: SearchMode,
@@ -274,6 +282,15 @@ impl RustCloudApp {
 
         let client = SoundCloudClient::new(cfg.oauth_token.clone(), cfg.client_id.clone())
             .expect("HTTP client initialization failed");
+        rt.block_on(async {
+            client
+                .set_oauth_session_id(cfg.oauth_session_id.clone())
+                .await;
+            client.set_oauth_api_host(cfg.oauth_api_host.clone()).await;
+            client
+                .set_web_discover_token(cfg.web_discover_token.clone())
+                .await;
+        });
 
         let eq_params = Arc::new(EqParams::default());
         eq_params.set(cfg.eq_enabled, &cfg.eq_gains, cfg.eq_no_clip);
@@ -368,6 +385,14 @@ impl RustCloudApp {
             user: None,
             auth_verifying: false,
             token_input: String::new(),
+            oauth_in_progress: false,
+            oauth_pending_url: None,
+            oauth_pending_host: None,
+            oauth_cancel: None,
+            oauth_flow_gen: 0,
+            show_cookie_login: false,
+            web_discover_input: String::new(),
+            web_discover_verifying: false,
             search_mode: SearchMode::Tracks,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -485,7 +510,7 @@ impl RustCloudApp {
             last_winit_blur: winit_blur,
         };
 
-        if app.cfg.oauth_token.is_some() {
+        if app.has_any_saved_auth() {
             app.verify_session();
         }
         app
@@ -497,6 +522,18 @@ impl RustCloudApp {
 
     pub fn has_direct_token(&self) -> bool {
         self.cfg.oauth_token.is_some()
+    }
+
+    pub fn has_oauth_session(&self) -> bool {
+        self.cfg.oauth_session_id.is_some()
+    }
+
+    pub fn has_any_saved_auth(&self) -> bool {
+        self.has_direct_token() || self.has_oauth_session()
+    }
+
+    pub fn has_web_discover_boost(&self) -> bool {
+        self.cfg.web_discover_token.is_some()
     }
 
     pub fn set_language(&mut self, lang: Language) {
@@ -828,7 +865,7 @@ impl RustCloudApp {
     }
 
     pub fn verify_session(&mut self) {
-        if !self.has_direct_token() {
+        if !self.has_any_saved_auth() {
             return;
         }
         self.auth_verifying = true;
@@ -854,6 +891,98 @@ impl RustCloudApp {
             }
             wake();
         });
+    }
+
+    pub fn start_browser_oauth_login(&mut self) {
+        self.cancel_browser_oauth_login();
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        let flow_gen = self.oauth_flow_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.oauth_cancel = Some(cancel.clone());
+        self.oauth_in_progress = true;
+        self.oauth_pending_url = None;
+        self.oauth_pending_host = None;
+
+        let http = self.client.http_client();
+        let custom_host = self.cfg.custom_oauth_api_host.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            crate::api::oauth_login::run_browser_oauth_flow(
+                http,
+                custom_host,
+                cancel,
+                flow_gen,
+                tx,
+                wake,
+            )
+            .await;
+        });
+        self.push_info(tr(
+            self.lang(),
+            "Opening SoundCloud sign-in in your browser...",
+            "Открываем вход SoundCloud в браузере...",
+        ));
+    }
+
+    pub fn cancel_browser_oauth_login(&mut self) {
+        if let Some(flag) = self.oauth_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.oauth_in_progress = false;
+        self.oauth_pending_url = None;
+        self.oauth_pending_host = None;
+    }
+
+    pub fn submit_web_discover_boost(&mut self) {
+        let lang = self.lang();
+        let Some(tok) = extract_smart_token(&self.web_discover_input) else {
+            self.push_error(tr(
+                lang,
+                "Could not extract a valid oauth_token",
+                "Не удалось извлечь корректный oauth_token",
+            ));
+            return;
+        };
+        self.web_discover_input.clear();
+        self.web_discover_verifying = true;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            match client.verify_web_discover_token(&tok).await {
+                Ok(clean) => {
+                    let _ = tx.send(AppEvent::WebDiscoverBoostVerified { token: clean });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::WebDiscoverBoostFailed { error });
+                }
+            }
+            wake();
+        });
+        self.push_info(tr(
+            lang,
+            "Verifying Web Discover token...",
+            "Проверка токена Web Discover...",
+        ));
+    }
+
+    pub fn clear_web_discover_boost(&mut self) {
+        self.web_discover_verifying = false;
+        self.cfg.web_discover_token = None;
+        self.save_config();
+        let client = self.client.clone();
+        self.rt.spawn(async move {
+            client.set_web_discover_token(None).await;
+        });
+        self.push_info(tr(
+            self.lang(),
+            "Web Discover Boost removed",
+            "Токен Web Discover Boost удалён",
+        ));
+        if self.nav_tab == NavTab::ForYou {
+            self.load_recommendations();
+        }
     }
 
     pub fn check_for_updates(&mut self) {
@@ -913,8 +1042,13 @@ impl RustCloudApp {
     }
 
     pub fn sign_out(&mut self) {
+        self.cancel_browser_oauth_login();
         self.auth_verifying = false;
+        self.web_discover_verifying = false;
+        let old_session_id = self.cfg.oauth_session_id.take();
+        let old_api_host = self.cfg.oauth_api_host.take();
         self.cfg.oauth_token = None;
+        self.cfg.web_discover_token = None;
         self.save_config();
 
         self.user = None;
@@ -930,8 +1064,15 @@ impl RustCloudApp {
         self.close_playlist_detail();
 
         let client = self.client.clone();
+        let http = client.http_client();
         self.rt.spawn(async move {
+            if let Some(sid) = old_session_id {
+                SoundCloudClient::logout_remote_session(http, sid, old_api_host).await;
+            }
             client.set_oauth_token(None).await;
+            client.set_oauth_session_id(None).await;
+            client.set_oauth_api_host(None).await;
+            client.set_web_discover_token(None).await;
             client.set_user_id(None).await;
             client.set_analytics_id(None).await;
         });
@@ -1322,7 +1463,7 @@ impl RustCloudApp {
     }
 
     fn record_cloud_history_optimistic(&mut self, track: Track) {
-        if self.has_direct_token() && track.id > 0 {
+        if self.user.is_some() && track.id > 0 {
             self.cloud_play_history.retain(|t| t.id != track.id);
             self.cloud_play_history.insert(0, track);
             self.cloud_play_history.truncate(MAX_CLOUD_HISTORY);
@@ -1357,13 +1498,13 @@ impl RustCloudApp {
         });
     }
 
-    /// Loads native SoundCloud Home shelves (`/me/play-history/contexts` + `/mixed-selections`)
-    /// and cloud play history (`/me/play-history/tracks`) strictly on demand.
+    /// Loads native SoundCloud Home shelves and cloud play history strictly on demand.
+    /// Supports both durable OAuth 2.1 gateway sessions and direct `oauth_token`.
     pub fn load_recommendations(&mut self) {
         if self.rec_loading {
             return;
         }
-        if !self.has_direct_token() {
+        if self.user.is_none() && !self.has_any_saved_auth() {
             self.clear_recommendations_state();
             return;
         }
@@ -1372,11 +1513,17 @@ impl RustCloudApp {
         self.rec_loading = true;
         self.rec_error = None;
 
+        let lang = self.lang();
+        let username = self.user.as_ref().map(|u| u.username.clone());
+        let liked_seeds: Vec<Track> = self.likes.iter().take(48).cloned().collect();
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_recommendations().await {
+            match client
+                .fetch_recommendations(lang, username.as_deref(), &liked_seeds)
+                .await
+            {
                 Ok(data) => {
                     let _ = tx.send(AppEvent::RecommendationsLoaded { gen, data });
                 }
@@ -2429,9 +2576,23 @@ impl RustCloudApp {
                     self.auth_verifying = false;
                     let mut should_save = false;
                     if let Some(tok) = token {
+                        self.cancel_browser_oauth_login();
+                        let old_sid = self.cfg.oauth_session_id.take();
+                        let old_host = self.cfg.oauth_api_host.take();
                         self.cfg.oauth_token = Some(tok);
+                        self.cfg.web_discover_token = None;
                         self.clear_recommendations_state();
                         should_save = true;
+                        let client = self.client.clone();
+                        let http = client.http_client();
+                        self.rt.spawn(async move {
+                            if let Some(sid) = old_sid {
+                                SoundCloudClient::logout_remote_session(http, sid, old_host).await;
+                            }
+                            client.set_oauth_session_id(None).await;
+                            client.set_oauth_api_host(None).await;
+                            client.set_web_discover_token(None).await;
+                        });
                     }
                     if let Some(cid) = client_id {
                         if self.cfg.client_id.as_deref() != Some(cid.as_str()) {
@@ -2476,19 +2637,107 @@ impl RustCloudApp {
                         self.load_recommendations();
                     }
                 }
+                AppEvent::OAuthLoginUrlReady {
+                    auth_url,
+                    api_host,
+                    flow_gen,
+                } => {
+                    if flow_gen != self.oauth_flow_gen {
+                        continue;
+                    }
+                    self.oauth_pending_url = Some(auth_url);
+                    self.oauth_pending_host = Some(api_host);
+                }
+                AppEvent::OAuthSessionCompleted {
+                    session_id,
+                    api_host,
+                    user,
+                    flow_gen,
+                } => {
+                    if flow_gen != self.oauth_flow_gen {
+                        continue;
+                    }
+                    self.cancel_browser_oauth_login();
+                    self.auth_verifying = false;
+                    self.cfg.oauth_token = None;
+                    self.cfg.oauth_session_id = Some(session_id.clone());
+                    self.cfg.oauth_api_host = Some(api_host.clone());
+                    if let Err(err) = self.cfg.save_to(&self.cfg_path) {
+                        let msg = match self.lang() {
+                            Language::En => format!("Failed to save OAuth session: {err}"),
+                            Language::Ru => format!("Не удалось сохранить OAuth-сессию: {err}"),
+                        };
+                        self.push_error(msg);
+                    }
+                    let uid = user.id;
+                    let analytics_id = user.analytics_id.clone();
+                    let name = user.username.clone();
+                    self.rt.block_on(async {
+                        self.client.set_oauth_token(None).await;
+                        self.client.set_oauth_session_id(Some(session_id)).await;
+                        self.client.set_oauth_api_host(Some(api_host)).await;
+                        self.client.set_user_id(Some(uid)).await;
+                        self.client.set_analytics_id(analytics_id).await;
+                    });
+                    self.user = Some(user);
+                    self.liked_track_ids.clear();
+                    self.clear_feed_state();
+                    self.clear_recommendations_state();
+                    let sign_msg = match self.lang() {
+                        Language::En => format!("Signed in as {name} (OAuth 2.1)"),
+                        Language::Ru => format!("Вы вошли как {name} (OAuth 2.1)"),
+                    };
+                    self.push_info(sign_msg);
+                    self.load_likes(false);
+                    self.load_playlists();
+                    if self.nav_tab == NavTab::Following {
+                        self.load_following_feed(false);
+                    } else if self.nav_tab == NavTab::ForYou {
+                        self.load_recommendations();
+                    }
+                }
+                AppEvent::WebDiscoverBoostVerified { token } => {
+                    self.web_discover_verifying = false;
+                    self.cfg.web_discover_token = Some(token);
+                    self.save_config();
+                    self.push_info(tr(
+                        self.lang(),
+                        "Web Discover Boost enabled",
+                        "Web Discover Boost подключён",
+                    ));
+                    self.clear_recommendations_state();
+                    if self.nav_tab == NavTab::ForYou {
+                        self.load_recommendations();
+                    }
+                }
+                AppEvent::WebDiscoverBoostFailed { error } => {
+                    self.web_discover_verifying = false;
+                    let msg = match self.lang() {
+                        Language::En => format!("Web Discover token rejected: {error}"),
+                        Language::Ru => format!("Токен Web Discover отклонён: {error}"),
+                    };
+                    self.push_error(msg);
+                }
                 AppEvent::AuthFailed {
                     error,
                     from_saved_session,
                 } => {
                     self.auth_verifying = false;
+                    if !from_saved_session {
+                        self.cancel_browser_oauth_login();
+                    }
                     if from_saved_session
                         && (error.contains("401") || error.contains("Invalid oauth_token"))
                     {
                         self.cfg.oauth_token = None;
+                        self.cfg.oauth_session_id = None;
+                        self.cfg.oauth_api_host = None;
                         self.save_config();
                         let client = self.client.clone();
                         self.rt.spawn(async move {
                             client.set_oauth_token(None).await;
+                            client.set_oauth_session_id(None).await;
+                            client.set_oauth_api_host(None).await;
                             client.set_user_id(None).await;
                         });
                         self.push_error(tr(
@@ -3153,6 +3402,19 @@ impl RustCloudApp {
                     self.rec_loading = false;
                     self.rec_loaded_once = true;
                     self.rec_error = None;
+                    if data.web_discover_token_expired && self.cfg.web_discover_token.is_some() {
+                        self.cfg.web_discover_token = None;
+                        self.save_config();
+                        let client = self.client.clone();
+                        self.rt.spawn(async move {
+                            client.set_web_discover_token(None).await;
+                        });
+                        self.push_info(tr(
+                            self.lang(),
+                            "Web Discover Boost token expired — continuing with your OAuth session",
+                            "Токен Web Discover Boost истёк — продолжаем через вашу OAuth-сессию",
+                        ));
+                    }
                     self.stamp_known_likes(&mut data.recent_tracks);
                     for shelf in &mut data.shelves {
                         for item in &mut shelf.items {

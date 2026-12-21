@@ -145,7 +145,7 @@ pub enum ForYouTab {
 }
 
 /// How a recommended mix, album, or playlist card resolves its tracks on click/play.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum RecommendedPlaylistSource {
     /// Official SoundCloud system playlist (`/system-playlists/{urn}`),
     /// e.g. `soundcloud:system-playlists:personalized-tracks::...`, `discovery:...`,
@@ -153,6 +153,15 @@ pub enum RecommendedPlaylistSource {
     SystemPlaylist { urn: String },
     /// Regular SoundCloud playlist or album (`/playlists/{id}`).
     SoundCloudPlaylist,
+    /// Personalized mix anchored on the listener's own SoundCloud tracks (resolved on click
+    /// via SoundCloud's `/tracks/{seed_id}/related` consensus with seed tracks at the top).
+    TrackSeededMix { seed_tracks: Vec<Track> },
+}
+
+impl RecommendedPlaylistSource {
+    pub fn is_regular_soundcloud_playlist(&self) -> bool {
+        matches!(self, Self::SoundCloudPlaylist)
+    }
 }
 
 /// Recommended mix, playlist, or album card returned by SoundCloud Home endpoints.
@@ -194,6 +203,8 @@ pub struct HomeShelf {
 pub struct RecommendationsData {
     pub shelves: Vec<HomeShelf>,
     pub recent_tracks: Vec<Track>,
+    /// `true` when an optional secondary `web_discover_token` returned 401 and was bypassed.
+    pub web_discover_token_expired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -342,6 +353,23 @@ pub enum AppEvent {
     AuthFailed {
         error: String,
         from_saved_session: bool,
+    },
+    OAuthLoginUrlReady {
+        auth_url: String,
+        api_host: String,
+        flow_gen: u64,
+    },
+    OAuthSessionCompleted {
+        session_id: String,
+        api_host: String,
+        user: User,
+        flow_gen: u64,
+    },
+    WebDiscoverBoostVerified {
+        token: String,
+    },
+    WebDiscoverBoostFailed {
+        error: String,
     },
     SearchResults {
         tracks: Vec<Track>,

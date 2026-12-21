@@ -213,6 +213,11 @@ impl SoundCloudClient {
             } else if self.has_direct_token().await {
                 let f_url = format!("{SC_API_V2}/users/{my_id}/followings/{user_id}");
                 self.api_send_empty(Method::GET, &f_url).await.is_ok()
+            } else if self.has_oauth_session().await {
+                let path = format!(
+                    "/users/soundcloud%3Ausers%3A{my_id}/followings/soundcloud%3Ausers%3A{user_id}"
+                );
+                self.gateway_send_empty(Method::GET, &path).await.is_ok()
             } else {
                 false
             }
@@ -313,12 +318,17 @@ impl SoundCloudClient {
         target_user_id: u64,
         follow: bool,
     ) -> Result<(), String> {
-        if !self.has_direct_token().await {
-            return Err("Sign in required to follow creators".to_string());
+        if self.has_direct_token().await {
+            let method = if follow { Method::PUT } else { Method::DELETE };
+            let url = format!("{SC_API_V2}/users/{my_user_id}/followings/{target_user_id}");
+            return self.api_send_empty(method, &url).await;
         }
-        let method = if follow { Method::PUT } else { Method::DELETE };
-        let url = format!("{SC_API_V2}/users/{my_user_id}/followings/{target_user_id}");
-        self.api_send_empty(method, &url).await
+        if self.has_oauth_session().await {
+            let method = if follow { Method::PUT } else { Method::DELETE };
+            let path = format!("/me/followings/soundcloud%3Ausers%3A{target_user_id}");
+            return self.gateway_send_empty(method, &path).await;
+        }
+        Err("Sign in required to follow creators".to_string())
     }
 }
 

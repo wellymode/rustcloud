@@ -1436,6 +1436,20 @@ impl SoundCloudClient {
             .unwrap_or_default();
         let ranked = rank_transcodings_for_format(&transcodings, prefer_hq, format_pref);
         if ranked.is_empty() {
+            if !self.has_direct_token().await && self.has_oauth_session().await {
+                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
+                    self,
+                    track_id,
+                    prefer_hq,
+                    0.0,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                {
+                    return Ok(outcome);
+                }
+            }
             return Err("Full track is unavailable (Go+ / DRM or preview only)".to_string());
         }
 
@@ -1505,6 +1519,7 @@ impl SoundCloudClient {
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
         let resolve_started = Instant::now();
+        let use_oauth_gateway = !self.has_direct_token().await && self.has_oauth_session().await;
         let track_url = format!(
             "{SC_API_V2}/tracks/{}?access=playable,preview,blocked",
             track_id
@@ -1586,6 +1601,23 @@ impl SoundCloudClient {
                 )
                 || all_locked_or_snipped;
 
+            // In OAuth 2.1 gateway mode, prefer the authenticated gateway stream first when
+            // seeking HQ or when the public track metadata is snipped/Go+.
+            if use_oauth_gateway && (track_is_snipped_or_go_plus || prefer_hq) {
+                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
+                    self,
+                    track_id,
+                    prefer_hq,
+                    start_offset_secs,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                {
+                    return Ok(outcome);
+                }
+            }
+
             let seeking_mid = start_offset_secs > 0.5;
             let ranked = rank_transcodings_inner(&transcodings, prefer_hq, seeking_mid);
             let auth = track.track_authorization.as_deref();
@@ -1655,6 +1687,35 @@ impl SoundCloudClient {
             initial_transcodings = transcodings;
         } else if let Err(e) = track_res {
             last_err = e;
+            if use_oauth_gateway {
+                if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
+                    self,
+                    track_id,
+                    prefer_hq,
+                    start_offset_secs,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
+
+        if use_oauth_gateway && !(track_is_snipped_or_go_plus || prefer_hq) {
+            if let Some(outcome) = crate::api::oauth_stream::try_stream_oauth_endpoint(
+                self,
+                track_id,
+                prefer_hq,
+                start_offset_secs,
+                effective_duration_secs,
+                sink,
+            )
+            .await
+            {
+                return Ok(outcome);
+            }
         }
 
         if let Some(preview_outcome) = self
