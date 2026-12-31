@@ -1,18 +1,16 @@
 use std::collections::HashMap;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::api::history::TrackPlaybackMeta;
 use crate::api::stream::StreamSink;
 use crate::models::StreamQuality;
 
 const MIN_AUDIO_SIZE: u64 = 8192;
 const AUDIO_SNIFF_LEN: usize = 16;
-const WRITE_BUF_CAPACITY: usize = 64 * 1024;
 const READ_STALL_LIMIT: Duration = Duration::from_secs(25);
 
 const STATE_RUNNING: u8 = 0;
@@ -108,9 +106,10 @@ pub struct LiveDownload {
     resolved_duration_ms: AtomicU64,
     complete_from_zero: AtomicBool,
     is_preview: AtomicBool,
-    telemetry: Mutex<Option<TrackPlaybackMeta>>,
+    play_signalled: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    changed: tokio::sync::Notify,
 }
 
 impl LiveDownload {
@@ -154,15 +153,14 @@ impl LiveDownload {
         self.resolved_duration_ms.store(ms, Ordering::Release);
     }
 
-    pub fn set_telemetry(&self, meta: TrackPlaybackMeta) {
-        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+    /// True once SoundCloud has been told about this play, so it must not be reported again.
+    pub fn play_signalled(&self) -> bool {
+        self.play_signalled.load(Ordering::Acquire)
     }
 
-    pub fn telemetry(&self) -> Option<TrackPlaybackMeta> {
-        self.telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// Waits until bytes arrive or the download ends, for at most `limit`.
+    pub async fn changed(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.changed.notified()).await;
     }
 
     pub fn set_stream_origin(&self, start_secs: f64, complete_from_zero: bool) {
@@ -220,6 +218,7 @@ impl LiveDownload {
     fn wake(&self) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
+        self.changed.notify_one();
     }
 }
 
@@ -271,9 +270,10 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         resolved_duration_ms: AtomicU64::new(0),
         complete_from_zero: AtomicBool::new(true),
         is_preview: AtomicBool::new(false),
-        telemetry: Mutex::new(None),
+        play_signalled: AtomicBool::new(false),
         lock: Mutex::new(()),
         cv: Condvar::new(),
+        changed: tokio::sync::Notify::new(),
     });
     live_registry()
         .lock()
@@ -393,11 +393,11 @@ impl Seek for GrowingReader {
     }
 }
 
-/// Streams HTTP audio chunks straight into a 64 KB `BufWriter` on disk and notifies
-/// `LiveDownload`, avoiding whole-file RAM buffers.
+/// Streams HTTP audio chunks straight to disk and notifies `LiveDownload`, avoiding
+/// whole-file RAM buffers. Unbuffered, because readers need every chunk immediately.
 pub struct DiskStreamSink {
     part_path: PathBuf,
-    writer: Mutex<Option<BufWriter<File>>>,
+    writer: Mutex<Option<File>>,
     live: Arc<LiveDownload>,
     written_bytes: AtomicU64,
     sniff: Mutex<Vec<u8>>,
@@ -413,7 +413,7 @@ impl DiskStreamSink {
             .map_err(|e| format!("Failed to create part file: {e}"))?;
         Ok(Self {
             part_path,
-            writer: Mutex::new(Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file))),
+            writer: Mutex::new(Some(file)),
             live,
             written_bytes: AtomicU64::new(0),
             sniff: Mutex::new(Vec::with_capacity(AUDIO_SNIFF_LEN)),
@@ -421,13 +421,7 @@ impl DiskStreamSink {
     }
 
     pub fn finalize_to(&self, final_path: &Path) -> Result<(), String> {
-        {
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut w) = guard.take() {
-                w.flush()
-                    .map_err(|e| format!("Flush before finalize failed: {e}"))?;
-            }
-        }
+        drop(self.writer.lock().unwrap_or_else(|e| e.into_inner()).take());
         if self.live.is_aborted() {
             let _ = fs::remove_file(&self.part_path);
             return Err("Stream aborted before finalize".to_string());
@@ -472,14 +466,14 @@ impl StreamSink for DiskStreamSink {
         self.live.set_preview_mode(duration_secs);
     }
 
-    fn on_track_telemetry(&self, meta: TrackPlaybackMeta) {
-        self.live.set_telemetry(meta);
+    fn on_play_signalled(&self) {
+        self.live.play_signalled.store(true, Ordering::Release);
     }
 
     fn on_reset(&self) {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(file) = File::create(&self.part_path) {
-            *guard = Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file));
+            *guard = Some(file);
         }
         self.written_bytes.store(0, Ordering::Release);
         self.sniff.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -508,9 +502,6 @@ impl StreamSink for DiskStreamSink {
             writer
                 .write_all(bytes)
                 .map_err(|e| format!("Disk cache write failed: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("Disk cache flush failed: {e}"))?;
         }
         self.written_bytes
             .fetch_add(bytes.len() as u64, Ordering::AcqRel);

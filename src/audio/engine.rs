@@ -5,7 +5,8 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -14,7 +15,6 @@ use rodio::mixer::Mixer;
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::Player;
 
-use crate::api::history::{PlayContext, TrackPlaybackMeta};
 use crate::api::SoundCloudClient;
 use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
@@ -25,9 +25,9 @@ use crate::audio::eq::{EqParams, Gains};
 use crate::audio::headless::BgAction;
 use crate::models::{AppEvent, StreamQuality};
 
-const STREAM_START_BYTES: u64 = 128 * 1024;
-const STREAM_SEEK_START_BYTES: u64 = 72 * 1024;
-const STREAM_RETRY_STEP_BYTES: u64 = 96 * 1024;
+const STREAM_START_BYTES: u64 = 64 * 1024;
+const STREAM_RETRY_STEP_BYTES: u64 = 48 * 1024;
+const STREAM_WAIT_MS: u64 = 40;
 const SEEK_COALESCE_MS: u64 = 25;
 const DEVICE_RETRY_MIN_MS: u64 = 400;
 const DEVICE_RETRY_MAX_MS: u64 = 16_000;
@@ -56,19 +56,13 @@ pub struct PlayTrackRequest {
     pub duration_hint_ms: u64,
     pub prefer_hq: bool,
     pub cache_limit_mb: u64,
-    pub track_meta: TrackPlaybackMeta,
-    pub play_context: PlayContext,
 }
 
-#[derive(Clone)]
-struct PlaySyncState {
+/// A started play that SoundCloud does not know about yet.
+struct UnreportedPlay {
     session_id: u64,
-    meta: TrackPlaybackMeta,
-    context: PlayContext,
-    prefer_hq: bool,
+    track_id: u64,
     client: SoundCloudClient,
-    play_reported: bool,
-    pause_reported: bool,
 }
 
 #[derive(Clone)]
@@ -155,7 +149,8 @@ pub struct AudioEngine {
     loading_gen: Arc<AtomicU64>,
     seek_gen: Arc<AtomicU64>,
     play_session_id: Arc<AtomicU64>,
-    play_sync: Arc<Mutex<Option<PlaySyncState>>>,
+    unreported_play: Arc<Mutex<Option<UnreportedPlay>>>,
+    watcher: Arc<OnceLock<Thread>>,
     audio_tx: Sender<AudioThreadCmd>,
     bg_tx: Arc<Mutex<Option<CbSender<BgAction>>>>,
     window_hidden: Arc<AtomicBool>,
@@ -369,7 +364,8 @@ impl AudioEngine {
             loading_gen: Arc::new(AtomicU64::new(0)),
             seek_gen: Arc::new(AtomicU64::new(0)),
             play_session_id: Arc::new(AtomicU64::new(0)),
-            play_sync: Arc::new(Mutex::new(None)),
+            unreported_play: Arc::new(Mutex::new(None)),
+            watcher: Arc::new(OnceLock::new()),
             audio_tx: cmd_tx,
             bg_tx: Arc::new(Mutex::new(None)),
             window_hidden,
@@ -396,7 +392,7 @@ impl AudioEngine {
 
     fn spawn_watcher(&self) {
         let engine = self.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("audio-watcher".into())
             .spawn(move || {
                 let mut last_pos_ms = 0u64;
@@ -404,16 +400,16 @@ impl AudioEngine {
                 let mut stall_cooldown = Instant::now();
 
                 loop {
+                    // Nothing to watch: sleep until `commit_player` wakes this thread.
+                    while !engine.has_track.load(Ordering::Acquire) {
+                        std::thread::park();
+                        last_pos_ms = 0;
+                        last_progress = Instant::now();
+                    }
                     std::thread::sleep(Duration::from_millis(WATCHER_INTERVAL_MS));
 
                     if engine.device_reconnected.swap(false, Ordering::Acquire) {
                         engine.reload_on_current_device();
-                    }
-
-                    if !engine.has_track.load(Ordering::Relaxed) {
-                        last_pos_ms = 0;
-                        last_progress = Instant::now();
-                        continue;
                     }
 
                     let is_loading = engine.loading_gen.load(Ordering::Acquire) != 0;
@@ -472,7 +468,6 @@ impl AudioEngine {
                             && !suppressed
                             && !engine.ended_notified.swap(true, Ordering::Relaxed)
                         {
-                            engine.report_pause_if_needed(Some("end"));
                             if engine.window_hidden.load(Ordering::Acquire) {
                                 if let Some(ref tx) = *lock_unpoisoned(&engine.bg_tx) {
                                     let _ = tx.send(BgAction::AudioEnded);
@@ -509,6 +504,9 @@ impl AudioEngine {
                     }
                 }
             });
+        if let Ok(handle) = spawned {
+            let _ = self.watcher.set(handle.thread().clone());
+        }
     }
 
     async fn ensure_output_ready(&self) {
@@ -535,118 +533,39 @@ impl AudioEngine {
             .compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
     }
 
-    fn report_pause_if_needed(&self, pause_reason: Option<&'static str>) {
-        let pos_ms = (*lock_unpoisoned(&self.position_secs) * 1000.0).round().max(0.0) as u64;
-        let to_report = {
-            let mut guard = lock_unpoisoned(&self.play_sync);
-            if let Some(ref mut state) = *guard {
-                if state.play_reported && !state.pause_reported {
-                    state.pause_reported = true;
-                    Some((state.client.clone(), state.meta.clone(), state.context.clone()))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((client, meta, context)) = to_report {
-            self.rt.spawn(async move {
-                let _ = client
-                    .record_pause_to_cloud(&meta, &context, pos_ms, pause_reason)
-                    .await;
-            });
+    /// Reports a play once it has lasted a moment, unless resolving its stream already did.
+    fn begin_play(&self, session_id: u64, track_id: u64, client: SoundCloudClient, signalled: bool) {
+        *lock_unpoisoned(&self.unreported_play) = (!signalled).then_some(UnreportedPlay {
+            session_id,
+            track_id,
+            client,
+        });
+        if !signalled {
+            self.schedule_play_report(session_id);
         }
     }
 
-    fn begin_play_sync_session(
-        &self,
-        session_id: u64,
-        client: SoundCloudClient,
-        meta: TrackPlaybackMeta,
-        context: PlayContext,
-        prefer_hq: bool,
-    ) {
-        // Flush final listen position for the previous track before switching sessions.
-        self.report_pause_if_needed(None);
-        {
-            let mut guard = lock_unpoisoned(&self.play_sync);
-            *guard = Some(PlaySyncState {
-                session_id,
-                meta,
-                context,
-                prefer_hq,
-                client,
-                play_reported: false,
-                pause_reported: false,
-            });
-        }
-        self.schedule_play_threshold_sync(session_id);
-    }
-
-    fn schedule_play_threshold_sync(&self, session_id: u64) {
+    fn schedule_play_report(&self, session_id: u64) {
         let engine = self.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(PLAY_HISTORY_THRESHOLD_MS)).await;
-            if engine.play_session_id.load(Ordering::Acquire) != session_id {
-                return;
-            }
             let is_playing = lock_unpoisoned(&engine.player)
                 .as_ref()
                 .is_some_and(|p| !p.is_paused());
-            let ended_naturally = engine.ended_notified.load(Ordering::Acquire);
-            if !is_playing && !ended_naturally {
+            if !is_playing && !engine.ended_notified.load(Ordering::Acquire) {
                 return;
             }
-
-            let live_telemetry = lock_unpoisoned(&engine.active)
-                .as_ref()
-                .and_then(|a| a.live.as_ref())
-                .and_then(|l| l.telemetry());
-
-            let job = {
-                let mut guard = lock_unpoisoned(&engine.play_sync);
-                match guard.as_mut() {
-                    Some(state) if state.session_id == session_id && !state.play_reported => {
-                        if let Some(ref fresh) = live_telemetry {
-                            state.meta.merge_fresh(fresh);
-                        }
-                        // Claim report slot immediately so concurrent resume calls never double-post.
-                        state.play_reported = true;
-                        Some((
-                            state.client.clone(),
-                            state.meta.clone(),
-                            state.context.clone(),
-                            state.prefer_hq,
-                        ))
-                    }
-                    _ => None,
+            // Taking the entry is what keeps pause/resume from reporting the same play twice.
+            let play = {
+                let mut guard = lock_unpoisoned(&engine.unreported_play);
+                if guard.as_ref().is_some_and(|p| p.session_id == session_id) {
+                    guard.take()
+                } else {
+                    None
                 }
             };
-
-            let Some((client, meta, context, prefer_hq)) = job else {
-                return;
-            };
-
-            match client.record_play_to_cloud(&meta, &context, prefer_hq).await {
-                Ok(hydrated) => {
-                    let mut guard = lock_unpoisoned(&engine.play_sync);
-                    if let Some(ref mut state) = *guard {
-                        if state.session_id == session_id {
-                            state.meta.merge_fresh(&hydrated);
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Reset flag on hard failure only if the user hasn't switched tracks,
-                    // keeping pause reporting quiet for an unreported play.
-                    let mut guard = lock_unpoisoned(&engine.play_sync);
-                    if let Some(ref mut state) = *guard {
-                        if state.session_id == session_id {
-                            state.play_reported = false;
-                        }
-                    }
-                }
+            if let Some(play) = play {
+                play.client.report_play(play.track_id).await;
             }
         });
     }
@@ -678,8 +597,12 @@ impl AudioEngine {
         if let Some(old) = old_player {
             old.stop();
         }
-        self.has_track.store(true, Ordering::Relaxed);
         self.ended_notified.store(false, Ordering::Relaxed);
+        if !self.has_track.swap(true, Ordering::AcqRel) {
+            if let Some(watcher) = self.watcher.get() {
+                watcher.unpark();
+            }
+        }
     }
 
     fn reload_on_current_device(&self) {
@@ -827,17 +750,20 @@ impl AudioEngine {
         self.loading_gen.store(generation, Ordering::Release);
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&self.pending_seek) = None;
+        *lock_unpoisoned(&self.unreported_play) = None;
         if self.active_track_id() == Some(req.track_id) {
             self.abort_active_live();
         }
 
         let engine = self.clone();
         let fallback_duration = (req.duration_hint_ms as f64) / 1000.0;
-        let track_meta = req.track_meta;
-        let play_context = req.play_context;
 
         self.rt.spawn(async move {
             engine.ensure_output_ready().await;
+            if !engine.has_track.load(Ordering::Acquire) {
+                // No player is attached to the old mixer, so there is nothing to reload on it.
+                engine.device_reconnected.store(false, Ordering::Release);
+            }
 
             // 1. Fast cached path (opens File via 64 KB BufReader, zero full-track RAM).
             if let Some(cached) = engine.cache.resolve_valid_cached(req.track_id) {
@@ -882,13 +808,7 @@ impl AudioEngine {
                                 },
                                 0.0,
                             );
-                            engine.begin_play_sync_session(
-                                play_session,
-                                client,
-                                track_meta,
-                                play_context,
-                                req.prefer_hq,
-                            );
+                            engine.begin_play(play_session, req.track_id, client, false);
                             let _ = engine
                                 .event_tx
                                 .send(AppEvent::TrackLoadReady { generation, quality });
@@ -914,7 +834,7 @@ impl AudioEngine {
                     req.cache_limit_mb,
                     false,
                     generation,
-                    Some((play_session, track_meta, play_context)),
+                    Some(play_session),
                 )
                 .await;
         });
@@ -1054,7 +974,7 @@ impl AudioEngine {
         cache_limit_mb: u64,
         start_paused: bool,
         generation: u64,
-        mut play_sync_start: Option<(u64, TrackPlaybackMeta, PlayContext)>,
+        mut new_play: Option<u64>,
     ) {
         let seeking_mid = start_offset_secs > 0.5;
         let part_path = if seeking_mid {
@@ -1082,6 +1002,7 @@ impl AudioEngine {
         let dl_sink = sink.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
+        let is_new_play = new_play.is_some();
         let dl_task = tokio::spawn(async move {
             let res = dl_client
                 .stream_track_from_offset(
@@ -1089,6 +1010,7 @@ impl AudioEngine {
                     prefer_hq,
                     start_offset_secs,
                     fallback_duration,
+                    is_new_play,
                     dl_sink.as_ref(),
                 )
                 .await;
@@ -1108,11 +1030,7 @@ impl AudioEngine {
             }
         });
 
-        let mut next_probe_bytes = if seeking_mid {
-            STREAM_SEEK_START_BYTES
-        } else {
-            STREAM_START_BYTES
-        };
+        let mut next_probe_bytes = STREAM_START_BYTES;
 
         let mut stream_started = false;
         let mut active_quality = if prefer_hq {
@@ -1215,16 +1133,12 @@ impl AudioEngine {
                                     },
                                     origin_secs,
                                 );
-                                if let Some((ps_id, mut meta, ctx)) = play_sync_start.take() {
-                                    if let Some(fresh) = live_ref.telemetry() {
-                                        meta.merge_fresh(&fresh);
-                                    }
-                                    self.begin_play_sync_session(
-                                        ps_id,
+                                if let Some(session) = new_play.take() {
+                                    self.begin_play(
+                                        session,
+                                        track_id,
                                         client.clone(),
-                                        meta,
-                                        ctx,
-                                        prefer_hq,
+                                        live_ref.play_signalled(),
                                     );
                                 }
                                 let _ = self.event_tx.send(AppEvent::TrackLoadReady {
@@ -1247,7 +1161,7 @@ impl AudioEngine {
             if dl_task.is_finished() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            live_ref.changed(Duration::from_millis(STREAM_WAIT_MS)).await;
         }
 
         match dl_task.await {
@@ -1359,17 +1273,8 @@ impl AudioEngine {
                                 },
                                 origin,
                             );
-                            if let Some((ps_id, mut meta, ctx)) = play_sync_start.take() {
-                                if let Some(fresh) = live_ref.telemetry() {
-                                    meta.merge_fresh(&fresh);
-                                }
-                                self.begin_play_sync_session(
-                                    ps_id,
-                                    client,
-                                    meta,
-                                    ctx,
-                                    prefer_hq,
-                                );
+                            if let Some(session) = new_play.take() {
+                                self.begin_play(session, track_id, client, live_ref.play_signalled());
                             }
                             let _ = self.event_tx.send(AppEvent::TrackLoadReady {
                                 generation,
@@ -1423,21 +1328,11 @@ impl AudioEngine {
     }
 
     fn on_playback_resumed(&self) {
-        let pending_session = {
-            let mut guard = lock_unpoisoned(&self.play_sync);
-            if let Some(ref mut state) = *guard {
-                if state.play_reported {
-                    state.pause_reported = false;
-                    None
-                } else {
-                    Some(state.session_id)
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(sid) = pending_session {
-            self.schedule_play_threshold_sync(sid);
+        let pending = lock_unpoisoned(&self.unreported_play)
+            .as_ref()
+            .map(|p| p.session_id);
+        if let Some(session_id) = pending {
+            self.schedule_play_report(session_id);
         }
     }
 
@@ -1455,7 +1350,6 @@ impl AudioEngine {
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
             p.pause();
         }
-        self.report_pause_if_needed(Some("pause"));
     }
 
     pub fn toggle_pause(&self) -> bool {
@@ -1473,27 +1367,19 @@ impl AudioEngine {
         } else {
             None
         };
-        match now_playing {
-            Some(true) => {
-                self.on_playback_resumed();
-                true
-            }
-            Some(false) => {
-                self.report_pause_if_needed(Some("pause"));
-                false
-            }
-            None => false,
+        if now_playing == Some(true) {
+            self.on_playback_resumed();
         }
+        now_playing.unwrap_or(false)
     }
 
     pub fn stop(&self) {
-        self.report_pause_if_needed(Some("pause"));
         self.has_track.store(false, Ordering::Relaxed);
         self.load_gen.fetch_add(1, Ordering::AcqRel);
         self.play_session_id.fetch_add(1, Ordering::AcqRel);
         self.loading_gen.store(0, Ordering::Release);
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
-        *lock_unpoisoned(&self.play_sync) = None;
+        *lock_unpoisoned(&self.unreported_play) = None;
         *lock_unpoisoned(&self.pending_seek) = None;
         self.abort_active_live();
         if let Some(old) = lock_unpoisoned(&self.player).take() {

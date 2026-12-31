@@ -206,20 +206,27 @@ impl SoundCloudClient {
 
     pub async fn fetch_user_profile(&self, user_id: u64) -> Result<UserProfile, String> {
         let url = format!("{SC_API_V2}/users/{user_id}");
-        let dto: FullUserDto = self.api_request_json(Method::GET, &url).await?;
-        let is_following = if let Some(my_id) = *self.user_id.read().await {
-            if my_id == user_id {
-                false
-            } else if self.has_direct_token().await {
-                let f_url = format!("{SC_API_V2}/users/{my_id}/followings/{user_id}");
-                self.api_send_empty(Method::GET, &f_url).await.is_ok()
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let (dto, is_following) = tokio::join!(
+            self.api_request_json::<FullUserDto>(Method::GET, &url),
+            self.is_following(user_id),
+        );
+        let dto = dto?;
         Ok(map_user_profile(dto, is_following))
+    }
+
+    /// The gateway answers this with a bare JSON boolean, not with a status code.
+    async fn is_following(&self, user_id: u64) -> bool {
+        let Some(my_id) = *self.user_id.read().await else {
+            return false;
+        };
+        if my_id == user_id {
+            return false;
+        }
+        let path =
+            format!("/users/soundcloud%3Ausers%3A{my_id}/followings/soundcloud%3Ausers%3A{user_id}");
+        self.gateway_request_json::<bool>(Method::GET, &path, None)
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn fetch_user_top_tracks(&self, user_id: u64) -> Result<Vec<Track>, String> {
@@ -309,16 +316,12 @@ impl SoundCloudClient {
 
     pub async fn set_user_followed(
         &self,
-        my_user_id: u64,
         target_user_id: u64,
         follow: bool,
     ) -> Result<(), String> {
-        if !self.has_direct_token().await {
-            return Err("Sign in required to follow creators".to_string());
-        }
         let method = if follow { Method::PUT } else { Method::DELETE };
-        let url = format!("{SC_API_V2}/users/{my_user_id}/followings/{target_user_id}");
-        self.api_send_empty(method, &url).await
+        let path = format!("/me/followings/soundcloud%3Ausers%3A{target_user_id}");
+        self.gateway_send_empty(method, &path).await
     }
 }
 

@@ -3,10 +3,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: u64,
-    #[serde(default)]
-    pub urn: Option<String>,
-    #[serde(default)]
-    pub analytics_id: Option<String>,
     pub username: String,
     pub avatar_url: Option<String>,
     pub permalink_url: Option<String>,
@@ -38,19 +34,15 @@ pub struct UserProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: u64,
-    pub urn: String,
     pub title: String,
     pub artist: String,
     #[serde(default)]
     pub artist_id: Option<u64>,
     #[serde(default)]
-    pub artist_urn: Option<String>,
-    #[serde(default)]
     pub artist_avatar_url: Option<String>,
     pub duration_ms: u64,
     pub artwork_url: Option<String>,
     pub permalink_url: Option<String>,
-    pub track_authorization: Option<String>,
     pub is_go_plus: bool,
     pub liked: bool,
     #[serde(default)]
@@ -145,7 +137,7 @@ pub enum ForYouTab {
 }
 
 /// How a recommended mix, album, or playlist card resolves its tracks on click/play.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum RecommendedPlaylistSource {
     /// Official SoundCloud system playlist (`/system-playlists/{urn}`),
     /// e.g. `soundcloud:system-playlists:personalized-tracks::...`, `discovery:...`,
@@ -153,6 +145,15 @@ pub enum RecommendedPlaylistSource {
     SystemPlaylist { urn: String },
     /// Regular SoundCloud playlist or album (`/playlists/{id}`).
     SoundCloudPlaylist,
+    /// Personalized mix anchored on the listener's own SoundCloud tracks (resolved on click
+    /// via SoundCloud's `/tracks/{seed_id}/related` consensus with seed tracks at the top).
+    TrackSeededMix { seed_tracks: Vec<Track> },
+}
+
+impl RecommendedPlaylistSource {
+    pub fn is_regular_soundcloud_playlist(&self) -> bool {
+        matches!(self, Self::SoundCloudPlaylist)
+    }
 }
 
 /// Recommended mix, playlist, or album card returned by SoundCloud Home endpoints.
@@ -337,16 +338,20 @@ pub enum AppEvent {
     AuthVerified {
         user: User,
         client_id: Option<String>,
-        token: Option<String>,
-        refresh_token: Option<String>,
-    },
-    TokensRefreshed {
-        oauth_token: String,
-        oauth_refresh_token: Option<String>,
     },
     AuthFailed {
         error: String,
         from_saved_session: bool,
+    },
+    OAuthLoginUrlReady {
+        auth_url: String,
+        flow_gen: u64,
+    },
+    OAuthSessionCompleted {
+        session_id: String,
+        api_host: String,
+        user: User,
+        flow_gen: u64,
     },
     SearchResults {
         tracks: Vec<Track>,
@@ -436,8 +441,6 @@ pub enum AppEvent {
     },
     LikesFailed(String),
     LikedTrackIdsLoaded(std::collections::HashSet<u64>),
-    PlayHistoryCleared,
-    PlayHistoryClearFailed(String),
     PlaylistsLoaded(Vec<Playlist>),
     PlaylistsFailed(String),
     PlaylistTracksLoaded {
@@ -537,16 +540,13 @@ mod tests {
     fn sample_track(id: u64, art: Option<&str>) -> Track {
         Track {
             id,
-            urn: format!("soundcloud:tracks:{id}"),
             title: format!("Song {id}"),
             artist: "Artist".to_string(),
             artist_id: Some(7),
-            artist_urn: Some("soundcloud:users:7".to_string()),
             artist_avatar_url: None,
             duration_ms: 180_000,
             artwork_url: art.map(str::to_string),
             permalink_url: None,
-            track_authorization: None,
             is_go_plus: false,
             liked: false,
             created_at: None,

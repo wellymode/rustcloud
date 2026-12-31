@@ -1,25 +1,27 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
 use crate::api::catalog::{normalize_nfc, RawUserDto};
-use crate::api::history::TrackPlaybackMeta;
 use crate::api::hls_crypto::{
     decrypt_aes128_cbc_pkcs7, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
     unwrap_mpeg_ts_audio, HlsKeyDirective,
 };
+use crate::api::oauth_stream::{stream_gateway_media, GatewayStream};
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
 use crate::config::DownloadFormatPreference;
 use crate::models::StreamQuality;
 
-const HLS_PREFETCH_SEGMENTS: usize = 2;
+const HLS_PREFETCH_SEGMENTS: usize = 3;
+const HLS_KEY_FETCHES: usize = 4;
 const SEGMENT_RETRY_DELAY_MS: u64 = 200;
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 560_000;
+pub(crate) const NOT_AUDIO_ERR: &str = "Progressive stream did not start with valid audio";
 
 /// Receives streaming download bytes sequentially so audio can be written directly
 /// to disk with zero whole-track RAM buffering.
@@ -28,7 +30,8 @@ pub trait StreamSink: Send + Sync {
     fn on_stream_origin(&self, _start_secs: f64, _complete_from_zero: bool) {}
     fn on_resolved_duration(&self, _duration_secs: f64) {}
     fn on_preview_mode(&self, _duration_secs: f64) {}
-    fn on_track_telemetry(&self, _meta: TrackPlaybackMeta) {}
+    /// SoundCloud already learned about this play while the stream was being resolved.
+    fn on_play_signalled(&self) {}
     fn on_reset(&self);
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String>;
 }
@@ -87,41 +90,12 @@ pub struct TrackExtraMeta {
 
 #[derive(Debug, Deserialize)]
 struct ResolvedTrackDto {
-    urn: Option<String>,
     duration: Option<u64>,
     full_duration: Option<u64>,
     policy: Option<String>,
     monetization_model: Option<String>,
     media: Option<TrackMedia>,
     track_authorization: Option<String>,
-    user: Option<RawUserDto>,
-}
-
-fn resolved_owner_urn(user: Option<&RawUserDto>) -> Option<String> {
-    let u = user?;
-    u.urn
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| u.id.map(|id| format!("soundcloud:users:{id}")))
-}
-
-fn extract_url_host(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-}
-
-pub(crate) fn rank_transcodings_for_telemetry(
-    transcodings: &[Transcoding],
-    prefer_hq: bool,
-) -> Option<&Transcoding> {
-    rank_transcodings_inner(transcodings, prefer_hq, false)
-        .into_iter()
-        .next()
-        .or_else(|| rank_preview_transcodings(transcodings).into_iter().next())
-        .or_else(|| transcodings.first())
 }
 
 #[derive(Debug, Deserialize)]
@@ -676,16 +650,11 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     }
 
     let is_sc_host = host.ends_with("soundcloud.com") || host.ends_with("soundcloud.cloud");
-    let mut req = if is_sc_host {
+    let req = if is_sc_host {
         sc.http.get(&target)
     } else {
         sc.media_http.get(&target)
     };
-    if is_sc_host {
-        if let Some(tok) = sc.oauth_token_value().await {
-            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
-        }
-    }
     let resp = req
         .send()
         .await
@@ -849,7 +818,7 @@ async fn stream_progressive_from_offset_inner(
             if !header_checked {
                 header_checked = true;
                 if !is_streamable_audio_prefix(&chunk) {
-                    return Err("Progressive stream did not start with valid audio".to_string());
+                    return Err(NOT_AUDIO_ERR.to_string());
                 }
             }
             received += chunk.len() as u64;
@@ -926,29 +895,37 @@ async fn stream_hls_from_offset_inner(
     let is_complete = start_idx == 0;
 
     // Validate encryption method up front so Widevine/FairPlay CENC falls back immediately.
-    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
-    match &playlist.init_key {
-        HlsKeyDirective::UnsupportedDrm(m) => {
-            return Err(format!("Unsupported HLS init DRM method: {m}"));
-        }
-        HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
-            let key = fetch_hls_aes_key(sc, uri).await?;
-            key_cache.insert(uri.clone(), key);
-        }
-        _ => {}
-    }
-    for seg in &playlist.segments[start_idx..] {
-        match &seg.key {
+    let mut key_uris: Vec<String> = Vec::new();
+    let directives = std::iter::once(&playlist.init_key)
+        .chain(playlist.segments[start_idx..].iter().map(|s| &s.key));
+    for directive in directives {
+        match directive {
             HlsKeyDirective::UnsupportedDrm(m) => {
                 return Err(format!("Unsupported HLS DRM method: {m}"));
             }
-            HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
-                let key = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), key);
+            HlsKeyDirective::Aes128 { uri, .. } if !key_uris.contains(uri) => {
+                key_uris.push(uri.clone());
             }
             _ => {}
         }
     }
+    let mut key_cache: HashMap<String, [u8; 16]> = stream::iter(key_uris)
+        .map(|uri| async move {
+            let key = fetch_hls_aes_key(sc, &uri).await?;
+            Ok::<_, String>((uri, key))
+        })
+        .buffer_unordered(HLS_KEY_FETCHES)
+        .try_collect()
+        .await?;
+
+    // Dropping this stream on any early return also cancels the requests in flight.
+    let mut segments = stream::iter(start_idx..playlist.segments.len())
+        .map(|idx| {
+            let url = &playlist.segments[idx].url;
+            async move { (idx, fetch_segment_with_retry(&sc.media_http, url).await) }
+        })
+        .buffered(HLS_PREFETCH_SEGMENTS);
+    let mut first_segment = None;
 
     sink.on_reset();
     if total_dur > 1.0 {
@@ -959,7 +936,13 @@ async fn stream_hls_from_offset_inner(
 
     let mut emitted_audio_header = false;
     if let Some(ref init) = playlist.init_url {
-        let mut init_data = fetch_segment_with_retry(&sc.media_http, init).await?;
+        let (init_data, first) = futures_util::future::join(
+            fetch_segment_with_retry(&sc.media_http, init),
+            segments.next(),
+        )
+        .await;
+        let mut init_data = init_data?;
+        first_segment = first;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
             let key = key_cache
                 .get(uri)
@@ -999,70 +982,30 @@ async fn stream_hls_from_offset_inner(
         }
     }
 
-    type SegmentFetchTask = (usize, tokio::task::JoinHandle<Result<Vec<u8>, String>>);
-    let mut inflight: Vec<SegmentFetchTask> = Vec::new();
-    let mut next_idx = start_idx;
-    let total_segs = playlist.segments.len();
-
-    let fill_window = |inflight: &mut Vec<SegmentFetchTask>, next_idx: &mut usize| {
-        while *next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
-            let c = sc.media_http.clone();
-            let u = playlist.segments[*next_idx].url.clone();
-            let idx = *next_idx;
-            inflight.push((
-                idx,
-                tokio::spawn(async move { fetch_segment_with_retry(&c, &u).await }),
-            ));
-            *next_idx += 1;
+    loop {
+        let next = match first_segment.take() {
+            Some(first) => Some(first),
+            None => segments.next().await,
+        };
+        let Some((idx, fetched)) = next else { break };
+        let mut segment = fetched.map_err(|e| format!("HLS segment failed: {e}"))?;
+        if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[idx].key {
+            let key = key_cache
+                .get(uri)
+                .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
+            let computed_iv = segment_iv(*iv, playlist.media_sequence, idx);
+            segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
         }
-    };
-
-    fill_window(&mut inflight, &mut next_idx);
-
-    while !inflight.is_empty() {
-        let (orig_idx, handle) = inflight.remove(0);
-        match handle.await {
-            Ok(Ok(mut segment)) => {
-                if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
-                    let key = key_cache
-                        .get(uri)
-                        .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
-                    let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
-                    segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
-                }
-                if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
-                    segment = stripped;
-                }
-                if !emitted_audio_header {
-                    if !is_streamable_audio_prefix(&segment) {
-                        for (_, pending) in inflight {
-                            pending.abort();
-                        }
-                        return Err("HLS segment is not decodable audio".to_string());
-                    }
-                    emitted_audio_header = true;
-                }
-                if let Err(e) = sink.on_chunk(&segment) {
-                    for (_, pending) in inflight {
-                        pending.abort();
-                    }
-                    return Err(e);
-                }
-            }
-            Ok(Err(e)) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS segment failed: {e}"));
-            }
-            Err(e) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS task panicked: {e}"));
-            }
+        if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
+            segment = stripped;
         }
-        fill_window(&mut inflight, &mut next_idx);
+        if !emitted_audio_header {
+            if !is_streamable_audio_prefix(&segment) {
+                return Err("HLS segment is not decodable audio".to_string());
+            }
+            emitted_audio_header = true;
+        }
+        sink.on_chunk(&segment)?;
     }
 
     let resolved_dur = (total_dur > 1.0).then_some(total_dur);
@@ -1074,24 +1017,12 @@ impl SoundCloudClient {
         &self,
         transcoding_url: &str,
         track_auth: Option<&str>,
-        send_auth: bool,
     ) -> Result<String, String> {
-        if send_auth {
-            self.ensure_fresh_oauth_token().await;
-        }
         let cid = self.get_or_fetch_client_id().await?;
         let target = build_transcoding_target(transcoding_url, &cid, track_auth);
-        let used_tok = if send_auth {
-            self.oauth_token_value().await
-        } else {
-            None
-        };
-        let mut req = self.http.get(&target);
-        if let Some(ref tok) = used_tok {
-            req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
-        }
-
-        let resp = req
+        let resp = self
+            .http
+            .get(&target)
             .send()
             .await
             .map_err(|e| format!("Transcoding resolve error: {e}"))?;
@@ -1104,28 +1035,6 @@ impl SoundCloudClient {
         }
 
         let first_status = resp.status();
-        if send_auth
-            && first_status == reqwest::StatusCode::UNAUTHORIZED
-            && self.has_refresh_token().await
-        {
-            if let Ok(new_tok) = self.refresh_web_session(used_tok.as_deref()).await {
-                let retry_resp = self
-                    .http
-                    .get(&target)
-                    .header(AUTHORIZATION, format!("OAuth {new_tok}"))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Transcoding retry error: {e}"))?;
-                if retry_resp.status().is_success() {
-                    let resolved: TranscodingResolveResponse = retry_resp
-                        .json()
-                        .await
-                        .map_err(|e| format!("Transcoding JSON decode: {e}"))?;
-                    return Ok(resolved.url);
-                }
-            }
-        }
-
         if matches!(
             first_status,
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
@@ -1133,13 +1042,9 @@ impl SoundCloudClient {
             if let Ok(new_cid) = self.coalesced_refresh_client_id(Some(&cid)).await {
                 if new_cid != cid {
                     let retry_url = build_transcoding_target(transcoding_url, &new_cid, track_auth);
-                    let mut retry_req = self.http.get(&retry_url);
-                    if send_auth {
-                        if let Some(tok) = self.oauth_token.read().await.as_deref() {
-                            retry_req = retry_req.header(AUTHORIZATION, format!("OAuth {tok}"));
-                        }
-                    }
-                    let retry_resp = retry_req
+                    let retry_resp = self
+                        .http
+                        .get(&retry_url)
                         .send()
                         .await
                         .map_err(|e| format!("Transcoding retry error: {e}"))?;
@@ -1196,11 +1101,8 @@ impl SoundCloudClient {
 
     async fn try_stream_preview_candidates(
         &self,
-        track_id: u64,
-        base_telemetry: &TrackPlaybackMeta,
         candidates: &[&Transcoding],
         track_auth: Option<&str>,
-        send_auth: bool,
         preview_dur_secs: f64,
         start_offset_secs: f64,
         sink: &dyn StreamSink,
@@ -1211,9 +1113,8 @@ impl SoundCloudClient {
             0.0
         };
         for t in candidates {
-            let resolve_started = Instant::now();
             let Ok(media_url) = self
-                .resolve_transcoding_media_url_inner(&t.url, track_auth, send_auth)
+                .resolve_transcoding_media_url_inner(&t.url, track_auth)
                 .await
             else {
                 continue;
@@ -1223,19 +1124,6 @@ impl SoundCloudClient {
                 .as_ref()
                 .and_then(|f| f.protocol.as_deref())
                 .unwrap_or("");
-            let mut telemetry = base_telemetry.clone();
-            telemetry.track_id = track_id;
-            if let Some(auth) = track_auth.filter(|s| !s.is_empty()) {
-                if telemetry.track_authorization.is_none() {
-                    telemetry.track_authorization = Some(auth.to_string());
-                }
-            }
-            telemetry.preset = t.preset.clone();
-            telemetry.quality = t.quality.clone();
-            telemetry.protocol = (!proto.is_empty()).then(|| proto.to_string());
-            telemetry.media_host = extract_url_host(&media_url);
-            telemetry.startup_latency_ms = resolve_started.elapsed().as_millis().clamp(50, 5000) as u64;
-            sink.on_track_telemetry(telemetry);
             sink.on_preview_mode(preview_dur_secs);
             let res = if is_progressive_protocol(proto) {
                 stream_progressive_from_offset_inner(
@@ -1275,7 +1163,6 @@ impl SoundCloudClient {
     async fn try_stream_preview_fallback(
         &self,
         track_id: u64,
-        base_telemetry: &TrackPlaybackMeta,
         initial_transcodings: &[Transcoding],
         initial_auth: Option<&str>,
         initial_doc_dur_ms: Option<u64>,
@@ -1291,11 +1178,8 @@ impl SoundCloudClient {
         if !initial_previews.is_empty() {
             if let Some(outcome) = self
                 .try_stream_preview_candidates(
-                    track_id,
-                    base_telemetry,
                     &initial_previews,
                     initial_auth,
-                    true,
                     hint_secs,
                     start_offset_secs,
                     sink,
@@ -1306,25 +1190,14 @@ impl SoundCloudClient {
             }
         }
 
-        // Paid Go+ OAuth tokens receive only CENC transcodings on authenticated `/tracks/{id}`.
-        // Retry unauthenticated `api-v2` lookup once to fetch the public unencrypted 30s preview.
-        if self.has_direct_token().await || initial_transcodings.is_empty() {
+        // The first lookup failed or listed nothing: retry it once for the public 30s preview.
+        if initial_transcodings.is_empty() {
             if let Ok(anon_track) = self.fetch_anonymous_track_dto(track_id).await {
                 let anon_dur = anon_track
                     .duration
                     .filter(|&ms| (5_000..=45_000).contains(&ms))
                     .map(|ms| ms as f64 / 1000.0)
                     .unwrap_or(hint_secs);
-                let mut anon_telemetry = base_telemetry.clone();
-                if anon_telemetry.track_owner_urn.is_none() {
-                    anon_telemetry.track_owner_urn = resolved_owner_urn(anon_track.user.as_ref());
-                }
-                if anon_telemetry.policy.is_none() {
-                    anon_telemetry.policy = anon_track.policy.clone();
-                }
-                if anon_telemetry.monetization_model.is_none() {
-                    anon_telemetry.monetization_model = anon_track.monetization_model.clone();
-                }
                 let anon_list = anon_track
                     .media
                     .and_then(|m| m.transcodings)
@@ -1336,11 +1209,8 @@ impl SoundCloudClient {
                 if !anon_previews.is_empty() {
                     if let Some(outcome) = self
                         .try_stream_preview_candidates(
-                            track_id,
-                            &anon_telemetry,
                             &anon_previews,
                             anon_track.track_authorization.as_deref(),
-                            false,
                             anon_dur,
                             start_offset_secs,
                             sink,
@@ -1464,6 +1334,11 @@ impl SoundCloudClient {
             .unwrap_or_default();
         let ranked = rank_transcodings_for_format(&transcodings, prefer_hq, format_pref);
         if ranked.is_empty() {
+            if let GatewayStream::Media(media) =
+                self.resolve_gateway_stream(track_id, prefer_hq, true).await
+            {
+                return stream_gateway_media(self, &media, 0.0, effective_duration_secs, sink).await;
+            }
             return Err("Full track is unavailable (Go+ / DRM or preview only)".to_string());
         }
 
@@ -1472,7 +1347,7 @@ impl SoundCloudClient {
 
         for t in ranked {
             let media_url = match self
-                .resolve_transcoding_media_url_inner(&t.url, auth, true)
+                .resolve_transcoding_media_url_inner(&t.url, auth)
                 .await
             {
                 Ok(u) => u,
@@ -1521,45 +1396,67 @@ impl SoundCloudClient {
         Err(last_err)
     }
 
-    /// Resolves a track's highest-quality available stream from `start_offset_secs`
-    /// (`0.0` for full download, or mid-track HLS segment / HTTP byte-range for instant seek),
-    /// using direct SoundCloud `api-v2` transcodings.
+    /// Streams a track from `start_offset_secs` (`0.0` for the full track, or mid-track HLS
+    /// segment / HTTP byte range for an instant seek). Signed-in listeners are served through the
+    /// OAuth gateway; public `api-v2` transcodings are looked up alongside and used as a fallback.
+    /// `new_play` is false for seeks and device recovery, which must not count as another play.
     pub async fn stream_track_from_offset(
         &self,
         track_id: u64,
         prefer_hq: bool,
         start_offset_secs: f64,
         duration_hint_secs: f64,
+        new_play: bool,
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
-        let resolve_started = Instant::now();
         let track_url = format!(
             "{SC_API_V2}/tracks/{}?access=playable,preview,blocked",
             track_id
         );
-        let track_res: Result<ResolvedTrackDto, String> =
-            self.api_request_json(Method::GET, &track_url).await;
-
+        let mut lookup =
+            Box::pin(self.api_request_json::<ResolvedTrackDto>(Method::GET, &track_url));
+        let mut track_res: Option<Result<ResolvedTrackDto, String>> = None;
         let mut last_err = "All transcodings failed".to_string();
+        let mut gateway_media_failed = false;
+
+        if self.has_oauth_session().await {
+            let resolved = {
+                let resolve = self.resolve_gateway_stream(track_id, prefer_hq, !new_play);
+                tokio::pin!(resolve);
+                loop {
+                    tokio::select! {
+                        biased;
+                        answer = &mut resolve => break answer,
+                        track = &mut lookup, if track_res.is_none() => track_res = Some(track),
+                    }
+                }
+            };
+            if new_play && resolved != GatewayStream::Unreachable {
+                sink.on_play_signalled();
+            }
+            if let GatewayStream::Media(media) = resolved {
+                match stream_gateway_media(self, &media, start_offset_secs, duration_hint_secs, sink)
+                    .await
+                {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(e) => {
+                        last_err = e;
+                        gateway_media_failed = true;
+                        self.forget_resolved_stream();
+                    }
+                }
+            }
+        }
+
+        let track_res = match track_res {
+            Some(res) => res,
+            None => lookup.await,
+        };
         let mut effective_duration_secs = duration_hint_secs;
         let mut track_is_snipped_or_go_plus = false;
         let mut initial_transcodings: Vec<Transcoding> = Vec::new();
         let mut initial_auth: Option<String> = None;
         let mut initial_dur_ms: Option<u64> = None;
-        let mut base_telemetry = TrackPlaybackMeta {
-            track_id,
-            track_urn: format!("soundcloud:tracks:{track_id}"),
-            track_owner_urn: None,
-            track_authorization: None,
-            duration_ms: (duration_hint_secs.max(0.0) * 1000.0).round() as u64,
-            policy: None,
-            monetization_model: None,
-            preset: None,
-            quality: None,
-            protocol: None,
-            media_host: None,
-            startup_latency_ms: 280,
-        };
 
         if let Ok(track) = track_res {
             initial_dur_ms = track.duration;
@@ -1572,23 +1469,6 @@ impl SoundCloudClient {
                     effective_duration_secs = d as f64 / 1000.0;
                 }
             }
-
-            base_telemetry.track_urn = track
-                .urn
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("soundcloud:tracks:{track_id}"));
-            base_telemetry.track_owner_urn = resolved_owner_urn(track.user.as_ref());
-            base_telemetry.track_authorization = track
-                .track_authorization
-                .clone()
-                .filter(|s| !s.trim().is_empty());
-            base_telemetry.duration_ms = track
-                .full_duration
-                .filter(|&d| d > 0)
-                .or(track.duration)
-                .unwrap_or((effective_duration_secs.max(0.0) * 1000.0).round() as u64);
-            base_telemetry.policy = track.policy.clone();
-            base_telemetry.monetization_model = track.monetization_model.clone();
 
             let transcodings = track
                 .media
@@ -1620,7 +1500,7 @@ impl SoundCloudClient {
 
             for t in ranked {
                 let media_url = match self
-                    .resolve_transcoding_media_url_inner(&t.url, auth, true)
+                    .resolve_transcoding_media_url_inner(&t.url, auth)
                     .await
                 {
                     Ok(u) => u,
@@ -1638,14 +1518,6 @@ impl SoundCloudClient {
                     .as_ref()
                     .and_then(|f| f.protocol.as_deref())
                     .unwrap_or("");
-                let mut telemetry = base_telemetry.clone();
-                telemetry.preset = t.preset.clone();
-                telemetry.quality = t.quality.clone();
-                telemetry.protocol = (!proto.is_empty()).then(|| proto.to_string());
-                telemetry.media_host = extract_url_host(&media_url);
-                telemetry.startup_latency_ms =
-                    resolve_started.elapsed().as_millis().clamp(50, 5000) as u64;
-                sink.on_track_telemetry(telemetry);
                 let is_progressive = is_progressive_protocol(proto);
                 let res = if is_progressive {
                     stream_progressive_from_offset(
@@ -1685,10 +1557,29 @@ impl SoundCloudClient {
             last_err = e;
         }
 
+        // The gateway's best stream was undecodable (DRM) and nothing public is left: ask for the
+        // standard one before settling for a preview.
+        if gateway_media_failed && prefer_hq {
+            if let GatewayStream::Media(media) =
+                self.resolve_gateway_stream(track_id, false, false).await
+            {
+                if let Ok(outcome) = stream_gateway_media(
+                    self,
+                    &media,
+                    start_offset_secs,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
+
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
                 track_id,
-                &base_telemetry,
                 &initial_transcodings,
                 initial_auth.as_deref(),
                 initial_dur_ms,

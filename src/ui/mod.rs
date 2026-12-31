@@ -22,8 +22,8 @@ use egui::{
 use raw_window_handle::HasWindowHandle as _;
 use winit::window::{ResizeDirection, Window};
 
+use crate::api::catalog::PlaylistEdit;
 use crate::api::feed::{append_dedup_capped, MAX_FEED_ITEMS};
-use crate::api::history::{PlayContext, PlayTrigger, TrackPlaybackMeta};
 use crate::api::recommendations::MAX_CLOUD_HISTORY;
 use crate::api::updates::{check_github_updates, UpdateStatus};
 use crate::api::SoundCloudClient;
@@ -33,8 +33,7 @@ use crate::audio::{
     PlayTrackRequest, PlaybackSnapshot,
 };
 use crate::config::{
-    extract_smart_cookies, normalize_oauth_token, AppConfig, DownloadFormatPreference, Language,
-    ThemeMode, MIN_WINDOW_OPACITY,
+    AppConfig, DownloadFormatPreference, Language, ThemeMode, MIN_WINDOW_OPACITY,
 };
 use crate::i18n::{count_files, format_limit_label, plural_ru, tr};
 use crate::lyrics::{fetch_lyrics, normalize_soundcloud_meta};
@@ -62,7 +61,6 @@ struct PendingTrackLoad {
     track: Track,
     queue_index: usize,
     new_queue: Option<Vec<Track>>,
-    new_context: Option<PlayContext>,
 }
 
 pub struct RustCloudApp {
@@ -89,8 +87,10 @@ pub struct RustCloudApp {
     pub nav_tab: NavTab,
     pub user: Option<User>,
     pub auth_verifying: bool,
-    pub token_input: String,
-    pub refresh_token_input: String,
+    pub oauth_in_progress: bool,
+    pub oauth_pending_url: Option<String>,
+    oauth_cancel: Option<Arc<AtomicBool>>,
+    oauth_flow_gen: u64,
 
     // Search
     pub search_mode: SearchMode,
@@ -152,8 +152,6 @@ pub struct RustCloudApp {
     pub for_you_tab: ForYouTab,
     pub rec_shelves: Vec<HomeShelf>,
     pub cloud_play_history: Vec<Track>,
-    pub history_clear_confirm: bool,
-    pub history_clearing: bool,
     pub rec_loading: bool,
     pub rec_loaded_once: bool,
     pub rec_error: Option<String>,
@@ -193,7 +191,6 @@ pub struct RustCloudApp {
     // Queue & Playback
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
-    queue_context: PlayContext,
     playing_track: Option<Track>,
     pending_load: Option<PendingTrackLoad>,
     pub shuffle: bool,
@@ -273,23 +270,14 @@ impl RustCloudApp {
             }
         });
 
-        let client = SoundCloudClient::new(
-            cfg.oauth_token.clone(),
-            cfg.oauth_refresh_token.clone(),
-            cfg.client_id.clone(),
-        )
-        .expect("HTTP client initialization failed");
-        {
-            let tx_ref = event_tx.clone();
-            let wake_ref = wake_ui.clone();
-            client.set_on_tokens_refreshed(Some(Arc::new(move |oauth_token, oauth_refresh_token| {
-                let _ = tx_ref.send(AppEvent::TokensRefreshed {
-                    oauth_token,
-                    oauth_refresh_token,
-                });
-                wake_ref();
-            })));
-        }
+        let client = SoundCloudClient::new(cfg.client_id.clone())
+            .expect("HTTP client initialization failed");
+        rt.block_on(async {
+            client
+                .set_oauth_session_id(cfg.oauth_session_id.clone())
+                .await;
+            client.set_oauth_api_host(cfg.oauth_api_host.clone()).await;
+        });
 
         let eq_params = Arc::new(EqParams::default());
         eq_params.set(cfg.eq_enabled, &cfg.eq_gains, cfg.eq_no_clip);
@@ -383,8 +371,10 @@ impl RustCloudApp {
             nav_tab: NavTab::Search,
             user: None,
             auth_verifying: false,
-            token_input: String::new(),
-            refresh_token_input: String::new(),
+            oauth_in_progress: false,
+            oauth_pending_url: None,
+            oauth_cancel: None,
+            oauth_flow_gen: 0,
             search_mode: SearchMode::Tracks,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -436,8 +426,6 @@ impl RustCloudApp {
             for_you_tab: ForYouTab::MoreOfWhatYouLike,
             rec_shelves: Vec::new(),
             cloud_play_history: Vec::new(),
-            history_clear_confirm: false,
-            history_clearing: false,
             rec_loading: false,
             rec_loaded_once: false,
             rec_error: None,
@@ -469,7 +457,6 @@ impl RustCloudApp {
             update_status: UpdateStatus::Idle,
             queue: Vec::new(),
             queue_index: None,
-            queue_context: PlayContext::default(),
             playing_track: None,
             pending_load: None,
             shuffle: false,
@@ -502,7 +489,7 @@ impl RustCloudApp {
             last_winit_blur: winit_blur,
         };
 
-        if app.has_direct_token() {
+        if app.has_oauth_session() {
             app.verify_session();
         }
         app
@@ -512,12 +499,8 @@ impl RustCloudApp {
         self.cfg.language
     }
 
-    pub fn has_direct_token(&self) -> bool {
-        self.cfg.oauth_token.is_some() || self.cfg.oauth_refresh_token.is_some()
-    }
-
-    pub fn has_refresh_token(&self) -> bool {
-        self.cfg.oauth_refresh_token.is_some()
+    pub fn has_oauth_session(&self) -> bool {
+        self.cfg.oauth_session_id.is_some()
     }
 
     pub fn set_language(&mut self, lang: Language) {
@@ -608,11 +591,11 @@ impl RustCloudApp {
     }
 
     fn format_api_write_error(&self, err: &str) -> String {
-        if crate::api::catalog::is_captcha_blocked_error(err) {
+        if err == crate::api::catalog::PLAYLIST_WRITE_UNSUPPORTED {
             tr(
                 self.lang(),
-                "SoundCloud requires CAPTCHA verification in a browser for this action",
-                "SoundCloud требует пройти CAPTCHA в браузере для этого действия",
+                "this gateway cannot edit playlists. Sign out and pick the other one in Settings, Account",
+                "этот шлюз не умеет менять плейлисты. Выйдите и выберите другой в настройках, раздел «Аккаунт»",
             )
             .to_string()
         } else {
@@ -620,17 +603,16 @@ impl RustCloudApp {
         }
     }
 
-    /// Saves or removes another user's SoundCloud playlist/album via native `playlist_likes`
-    /// (`PUT/DELETE /users/{id}/playlist_likes/{playlist_id}`), syncing straight to Playlists.
+    /// Saves or removes another user's SoundCloud playlist/album, syncing straight to Playlists.
     pub fn toggle_playlist_saved(&mut self, playlist: Playlist) {
-        let Some(user_id) = self.user.as_ref().map(|u| u.id) else {
+        if self.user.is_none() {
             self.push_error(tr(
                 self.lang(),
                 "Sign in to save playlists",
                 "Войдите, чтобы сохранять плейлисты",
             ));
             return;
-        };
+        }
         if self.is_owned_cloud_playlist(&playlist) || self.playlist_like_busy.contains(&playlist.id) {
             return;
         }
@@ -643,7 +625,7 @@ impl RustCloudApp {
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
             let err = client
-                .set_playlist_liked(user_id, playlist_id, want_liked)
+                .set_playlist_liked(playlist_id, want_liked)
                 .await
                 .err();
             let _ = tx.send(AppEvent::PlaylistLikeToggled {
@@ -838,7 +820,6 @@ impl RustCloudApp {
         self.headless.sync_from_ui(
             &self.queue,
             self.queue_index,
-            &self.queue_context,
             self.shuffle,
             self.repeat,
             self.cfg.prefer_hq,
@@ -849,7 +830,7 @@ impl RustCloudApp {
     }
 
     pub fn verify_session(&mut self) {
-        if !self.has_direct_token() {
+        if !self.has_oauth_session() {
             return;
         }
         self.auth_verifying = true;
@@ -857,14 +838,12 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.verify_token_and_fetch_me().await {
+            match client.verify_session_and_fetch_me().await {
                 Ok(user) => {
                     let cid = client.current_client_id().await;
                     let _ = tx.send(AppEvent::AuthVerified {
                         user,
                         client_id: cid,
-                        token: None,
-                        refresh_token: None,
                     });
                 }
                 Err(error) => {
@@ -876,6 +855,62 @@ impl RustCloudApp {
             }
             wake();
         });
+    }
+
+    pub fn start_browser_oauth_login(&mut self) {
+        self.cancel_browser_oauth_login();
+        self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
+        let flow_gen = self.oauth_flow_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.oauth_cancel = Some(cancel.clone());
+        self.oauth_in_progress = true;
+        self.oauth_pending_url = None;
+
+        let http = self.client.gateway_http().clone();
+        let custom_host = self.cfg.custom_oauth_api_host.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        self.rt.spawn(async move {
+            crate::api::oauth_login::run_browser_oauth_flow(
+                http,
+                custom_host,
+                cancel,
+                flow_gen,
+                tx,
+                wake,
+            )
+            .await;
+        });
+        self.push_info(tr(
+            self.lang(),
+            "Opening SoundCloud sign-in in your browser...",
+            "Открываем вход SoundCloud в браузере...",
+        ));
+    }
+
+    /// Host of the gateway that holds (or will hold) this account's SoundCloud session.
+    pub fn gateway_host(&self) -> &str {
+        self.cfg
+            .oauth_api_host
+            .as_deref()
+            .or(self.cfg.custom_oauth_api_host.as_deref())
+            .unwrap_or(crate::api::MOTLY_AUTH_API_HOST)
+            .trim_start_matches("https://")
+    }
+
+    /// Picks the gateway for the next sign-in; `None` is the default one.
+    pub fn choose_gateway(&mut self, host: Option<&str>) {
+        self.cancel_browser_oauth_login();
+        self.cfg.custom_oauth_api_host = host.map(str::to_string);
+        self.save_config();
+    }
+
+    pub fn cancel_browser_oauth_login(&mut self) {
+        if let Some(flag) = self.oauth_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.oauth_in_progress = false;
+        self.oauth_pending_url = None;
     }
 
     pub fn check_for_updates(&mut self) {
@@ -893,97 +928,11 @@ impl RustCloudApp {
         });
     }
 
-    pub fn submit_manual_token(&mut self) {
-        let lang = self.lang();
-        let parsed = extract_smart_cookies(&self.token_input);
-        let extra_refresh = if !self.refresh_token_input.trim().is_empty() {
-            let parsed_rt = extract_smart_cookies(&self.refresh_token_input);
-            parsed_rt
-                .oauth_refresh_token
-                .or_else(|| normalize_oauth_token(&self.refresh_token_input))
-        } else {
-            None
-        };
-        let tok = parsed.oauth_token;
-        let rt = extra_refresh.or(parsed.oauth_refresh_token);
-
-        if tok.is_none() && rt.is_none() {
-            self.push_error(tr(
-                lang,
-                "Could not extract a valid oauth_token or oauth_refresh_token",
-                "Не удалось извлечь корректный oauth_token или oauth_refresh_token",
-            ));
-            return;
-        }
-        self.token_input.clear();
-        self.refresh_token_input.clear();
-        self.apply_direct_tokens(tok, rt);
-        self.push_info(tr(lang, "Verifying session...", "Проверка сессии..."));
-    }
-
-    pub fn attach_refresh_token(&mut self) {
-        let lang = self.lang();
-        let parsed = extract_smart_cookies(&self.refresh_token_input);
-        let Some(rt) = parsed
-            .oauth_refresh_token
-            .or_else(|| normalize_oauth_token(&self.refresh_token_input))
-        else {
-            self.push_error(tr(
-                lang,
-                "Could not extract a valid oauth_refresh_token",
-                "Не удалось извлечь корректный oauth_refresh_token",
-            ));
-            return;
-        };
-        self.refresh_token_input.clear();
-        self.cfg.oauth_refresh_token = Some(rt.clone());
-        self.save_config();
-        let client = self.client.clone();
-        self.rt.spawn(async move {
-            client.set_oauth_refresh_token(Some(rt)).await;
-        });
-        self.push_info(tr(
-            lang,
-            "Auto-refresh enabled (oauth_refresh_token saved)",
-            "Автообновление сессии включено (oauth_refresh_token сохранён)",
-        ));
-    }
-
-    fn apply_direct_tokens(&mut self, token: Option<String>, refresh_token: Option<String>) {
-        self.auth_verifying = true;
-        let client = self.client.clone();
-        let tx = self.event_tx.clone();
-        let wake = self.wake_ui.clone();
-        self.rt.spawn(async move {
-            match client
-                .verify_candidate_tokens(token.as_deref(), refresh_token.as_deref())
-                .await
-            {
-                Ok((user, final_tok, final_refresh)) => {
-                    let cid = client.current_client_id().await;
-                    let _ = tx.send(AppEvent::AuthVerified {
-                        user,
-                        client_id: cid,
-                        token: Some(final_tok),
-                        refresh_token: final_refresh,
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send(AppEvent::AuthFailed {
-                        error,
-                        from_saved_session: false,
-                    });
-                }
-            }
-            wake();
-        });
-    }
-
     pub fn sign_out(&mut self) {
+        self.cancel_browser_oauth_login();
         self.auth_verifying = false;
-        self.cfg.oauth_token = None;
-        self.cfg.oauth_refresh_token = None;
-        self.refresh_token_input.clear();
+        let old_session_id = self.cfg.oauth_session_id.take();
+        let old_api_host = self.cfg.oauth_api_host.take();
         self.save_config();
 
         self.user = None;
@@ -991,8 +940,6 @@ impl RustCloudApp {
         self.liked_track_ids.clear();
         self.liked_track_ids.shrink_to_fit();
         self.likes_next_href = None;
-        self.history_clear_confirm = false;
-        self.history_clearing = false;
         self.clear_feed_state();
         self.clear_recommendations_state();
         self.playlists.clear();
@@ -1000,10 +947,12 @@ impl RustCloudApp {
 
         let client = self.client.clone();
         self.rt.spawn(async move {
-            client.set_oauth_token(None).await;
-            client.set_oauth_refresh_token(None).await;
+            if let Some(sid) = old_session_id {
+                client.logout_remote_session(sid, old_api_host).await;
+            }
+            client.set_oauth_session_id(None).await;
+            client.set_oauth_api_host(None).await;
             client.set_user_id(None).await;
-            client.set_analytics_id(None).await;
         });
         self.push_info(tr(self.lang(), "Signed out", "Вы вышли из аккаунта"));
     }
@@ -1313,14 +1262,14 @@ impl RustCloudApp {
     }
 
     pub fn toggle_follow_artist(&mut self, target_user_id: u64, follow: bool) {
-        let Some(my_id) = self.user.as_ref().map(|u| u.id) else {
+        if self.user.is_none() {
             self.push_error(tr(
                 self.lang(),
                 "Sign in to follow artists",
                 "Войдите, чтобы подписываться на артистов",
             ));
             return;
-        };
+        }
         if self.profile_follow_busy {
             return;
         }
@@ -1340,7 +1289,7 @@ impl RustCloudApp {
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
             let error = client
-                .set_user_followed(my_id, target_user_id, follow)
+                .set_user_followed(target_user_id, follow)
                 .await
                 .err();
             let _ = tx.send(AppEvent::FollowToggleResult {
@@ -1368,8 +1317,6 @@ impl RustCloudApp {
         self.rec_shelves.shrink_to_fit();
         self.cloud_play_history.clear();
         self.cloud_play_history.shrink_to_fit();
-        self.history_clear_confirm = false;
-        self.history_clearing = false;
         self.rec_loading = false;
         self.rec_loaded_once = false;
         self.rec_error = None;
@@ -1392,48 +1339,20 @@ impl RustCloudApp {
     }
 
     fn record_cloud_history_optimistic(&mut self, track: Track) {
-        if self.has_direct_token() && track.id > 0 {
+        if self.user.is_some() && track.id > 0 {
             self.cloud_play_history.retain(|t| t.id != track.id);
             self.cloud_play_history.insert(0, track);
             self.cloud_play_history.truncate(MAX_CLOUD_HISTORY);
         }
     }
 
-    pub fn clear_cloud_play_history(&mut self) {
-        if self.history_clearing || !self.has_direct_token() {
-            return;
-        }
-        self.history_clear_confirm = false;
-        self.history_clearing = true;
-        self.push_info(tr(
-            self.lang(),
-            "Clearing SoundCloud history...",
-            "Очистка истории SoundCloud...",
-        ));
-
-        let client = self.client.clone();
-        let tx = self.event_tx.clone();
-        let wake = self.wake_ui.clone();
-        self.rt.spawn(async move {
-            match client.clear_play_history().await {
-                Ok(()) => {
-                    let _ = tx.send(AppEvent::PlayHistoryCleared);
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::PlayHistoryClearFailed(err));
-                }
-            }
-            wake();
-        });
-    }
-
-    /// Loads native SoundCloud Home shelves (`/me/play-history/contexts` + `/mixed-selections`)
-    /// and cloud play history (`/me/play-history/tracks`) strictly on demand.
+    /// Loads native SoundCloud Home shelves and cloud play history strictly on demand
+    /// via the durable OAuth 2.1 gateway session.
     pub fn load_recommendations(&mut self) {
         if self.rec_loading {
             return;
         }
-        if !self.has_direct_token() {
+        if self.user.is_none() && !self.has_oauth_session() {
             self.clear_recommendations_state();
             return;
         }
@@ -1442,12 +1361,18 @@ impl RustCloudApp {
         self.rec_loading = true;
         self.rec_error = None;
 
-        let client = self.client.clone();
         let lang = self.lang();
+        let username = self.user.as_ref().map(|u| u.username.clone());
+        let liked_seeds: Vec<Track> = self.likes.iter().take(48).cloned().collect();
+        let session_recent: Vec<Track> = self.cloud_play_history.iter().take(24).cloned().collect();
+        let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_recommendations(lang).await {
+            match client
+                .fetch_recommendations(lang, username.as_deref(), &liked_seeds, &session_recent)
+                .await
+            {
                 Ok(data) => {
                     let _ = tx.send(AppEvent::RecommendationsLoaded { gen, data });
                 }
@@ -1471,8 +1396,7 @@ impl RustCloudApp {
             && rec.playlist.tracks.len() >= rec.playlist.track_count;
         if fully_loaded {
             if auto_play {
-                let ctx = PlayContext::recommended_playlist(playlist_id, &rec.source);
-                self.play_from_list_with_context(rec.playlist.tracks, 0, ctx);
+                self.play_from_list(rec.playlist.tracks, 0);
             }
             return;
         }
@@ -1557,9 +1481,9 @@ impl RustCloudApp {
     }
 
     pub fn load_likes(&mut self, append: bool) {
-        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+        if self.user.is_none() {
             return;
-        };
+        }
         if !append {
             self.load_liked_track_ids();
         }
@@ -1574,7 +1498,7 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_likes(uid, next.as_deref()).await {
+            match client.fetch_likes(next.as_deref()).await {
                 Ok((tracks, next_href)) => {
                     let _ = tx.send(AppEvent::LikesLoaded {
                         tracks,
@@ -1591,15 +1515,15 @@ impl RustCloudApp {
     }
 
     pub fn load_playlists(&mut self) {
-        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+        if self.user.is_none() {
             return;
-        };
+        }
         self.playlists_loading = true;
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client.fetch_playlists(uid).await {
+            match client.fetch_playlists().await {
                 Ok(pls) => {
                     let _ = tx.send(AppEvent::PlaylistsLoaded(pls));
                 }
@@ -1742,9 +1666,9 @@ impl RustCloudApp {
             }
             let prev = pl.tracks.clone();
             if pl.move_track(idx, delta) {
-                let new_ids: Vec<u64> = pl.tracks.iter().map(|t| t.id).collect();
+                let edit = PlaylistEdit::Order(pl.tracks.iter().map(|t| t.id).collect());
                 let new_tracks = pl.tracks.clone();
-                self.sync_cloud_playlist_tracks(playlist_id, new_ids, new_tracks, prev);
+                self.sync_cloud_playlist_tracks(playlist_id, edit, new_tracks, prev);
             }
         }
     }
@@ -1761,11 +1685,16 @@ impl RustCloudApp {
             }
             if idx < pl.tracks.len() {
                 let prev = pl.tracks.clone();
-                pl.tracks.remove(idx);
+                let removed = pl.tracks.remove(idx);
                 pl.sync_derived_fields();
-                let new_ids: Vec<u64> = pl.tracks.iter().map(|t| t.id).collect();
+                let edit = if pl.tracks.iter().any(|t| t.id == removed.id) {
+                    // Listed twice: only the order says which copy goes.
+                    PlaylistEdit::Order(pl.tracks.iter().map(|t| t.id).collect())
+                } else {
+                    PlaylistEdit::Remove(removed.id)
+                };
                 let new_tracks = pl.tracks.clone();
-                self.sync_cloud_playlist_tracks(playlist_id, new_ids, new_tracks, prev);
+                self.sync_cloud_playlist_tracks(playlist_id, edit, new_tracks, prev);
             }
         }
     }
@@ -1821,7 +1750,7 @@ impl RustCloudApp {
     fn sync_cloud_playlist_tracks(
         &self,
         playlist_id: u64,
-        track_ids: Vec<u64>,
+        edit: PlaylistEdit,
         tracks: Vec<Track>,
         revert_tracks: Vec<Track>,
     ) {
@@ -1829,10 +1758,7 @@ impl RustCloudApp {
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            match client
-                .update_soundcloud_playlist_tracks(playlist_id, &track_ids)
-                .await
-            {
+            match client.edit_playlist_tracks(playlist_id, &edit).await {
                 Ok(()) => {
                     let _ = tx.send(AppEvent::CloudPlaylistTracksUpdated {
                         playlist_id,
@@ -1884,16 +1810,16 @@ impl RustCloudApp {
     }
 
     pub fn toggle_like(&mut self, track_id: u64, liked: bool) {
-        let Some(uid) = self.user.as_ref().map(|u| u.id) else {
+        if self.user.is_none() {
             return;
-        };
+        }
         self.apply_liked_flag(track_id, liked);
 
         let client = self.client.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_ui.clone();
         self.rt.spawn(async move {
-            if let Err(err) = client.set_track_liked(uid, track_id, liked).await {
+            if let Err(err) = client.set_track_liked(track_id, liked).await {
                 let _ = tx.send(AppEvent::LikeToggleFailed {
                     track_id,
                     revert_to: !liked,
@@ -2027,18 +1953,13 @@ impl RustCloudApp {
         }
     }
 
-    pub fn play_from_list_with_context(
-        &mut self,
-        tracks: Vec<Track>,
-        index: usize,
-        context: PlayContext,
-    ) {
+    pub fn play_from_list(&mut self, tracks: Vec<Track>, index: usize) {
         if tracks.is_empty() {
             return;
         }
         let idx = index.min(tracks.len() - 1);
         let track = tracks[idx].clone();
-        self.start_track_load(track, idx, Some(tracks), Some(context), PlayTrigger::Manual);
+        self.start_track_load(track, idx, Some(tracks));
     }
 
     pub fn enqueue_track(&mut self, track: Track) {
@@ -2100,14 +2021,9 @@ impl RustCloudApp {
     }
 
     pub fn play_queue_index(&mut self, idx: usize) {
-        self.play_queue_index_with_trigger(idx, PlayTrigger::Manual);
-    }
-
-    fn play_queue_index_with_trigger(&mut self, idx: usize, trigger: PlayTrigger) {
-        let Some(track) = self.queue.get(idx).cloned() else {
-            return;
-        };
-        self.start_track_load(track, idx, None, None, trigger);
+        if let Some(track) = self.queue.get(idx).cloned() {
+            self.start_track_load(track, idx, None);
+        }
     }
 
     /// Starts loading `track` in `AudioEngine` without switching the visible "Now Playing"
@@ -2117,14 +2033,7 @@ impl RustCloudApp {
         track: Track,
         queue_index: usize,
         new_queue: Option<Vec<Track>>,
-        new_context: Option<PlayContext>,
-        trigger: PlayTrigger,
     ) {
-        let effective_context = new_context
-            .as_ref()
-            .unwrap_or(&self.queue_context)
-            .for_position(queue_index, trigger);
-        let track_meta = TrackPlaybackMeta::from_track(&track);
         let gen = self.audio.play_track(
             self.client.clone(),
             PlayTrackRequest {
@@ -2132,8 +2041,6 @@ impl RustCloudApp {
                 duration_hint_ms: track.duration_ms,
                 prefer_hq: self.cfg.prefer_hq,
                 cache_limit_mb: self.cfg.audio_cache_limit_mb,
-                track_meta,
-                play_context: effective_context,
             },
         );
         self.active_load_gen = gen;
@@ -2143,16 +2050,12 @@ impl RustCloudApp {
             track,
             queue_index,
             new_queue,
-            new_context,
         });
     }
 
     fn commit_loaded_track(&mut self, mut pending: PendingTrackLoad, quality: StreamQuality) {
         if let Some(new_q) = pending.new_queue {
             self.queue = new_q;
-        }
-        if let Some(new_ctx) = pending.new_context {
-            self.queue_context = new_ctx;
         }
         self.queue_index = Some(pending.queue_index);
         if self.liked_track_ids.contains(&pending.track.id)
@@ -2257,28 +2160,23 @@ impl RustCloudApp {
     }
 
     pub fn play_next(&mut self, auto_advance: bool) {
-        let (target_len, current_idx, pending_list, pending_ctx) = match self.pending_load.as_ref() {
+        let (target_len, current_idx, pending_list) = match self.pending_load.as_ref() {
             Some(p) if !auto_advance => {
                 let len = p
                     .new_queue
                     .as_ref()
                     .map(Vec::len)
                     .unwrap_or(self.queue.len());
-                (
-                    len,
-                    Some(p.queue_index),
-                    p.new_queue.clone(),
-                    p.new_context.clone(),
-                )
+                (len, Some(p.queue_index), p.new_queue.clone())
             }
-            _ => (self.queue.len(), self.queue_index, None, None),
+            _ => (self.queue.len(), self.queue_index, None),
         };
         if target_len == 0 {
             return;
         }
         if auto_advance && self.repeat == RepeatMode::One {
             if let Some(idx) = current_idx {
-                self.play_queue_index_with_trigger(idx, PlayTrigger::Repeat);
+                self.play_queue_index(idx);
             }
             return;
         }
@@ -2291,18 +2189,13 @@ impl RustCloudApp {
                 _ => None,
             }
         };
-        let trigger = if auto_advance {
-            PlayTrigger::Auto
-        } else {
-            PlayTrigger::Manual
-        };
         if let Some(idx) = next {
             if let Some(list) = pending_list {
                 if let Some(track) = list.get(idx).cloned() {
-                    self.start_track_load(track, idx, Some(list), pending_ctx, trigger);
+                    self.start_track_load(track, idx, Some(list));
                 }
             } else {
-                self.play_queue_index_with_trigger(idx, trigger);
+                self.play_queue_index(idx);
             }
         } else if auto_advance {
             self.is_buffering = false;
@@ -2321,21 +2214,16 @@ impl RustCloudApp {
             self.seek_to(0.0);
             return;
         }
-        let (target_len, current_idx, pending_list, pending_ctx) = match self.pending_load.as_ref() {
+        let (target_len, current_idx, pending_list) = match self.pending_load.as_ref() {
             Some(p) => {
                 let len = p
                     .new_queue
                     .as_ref()
                     .map(Vec::len)
                     .unwrap_or(self.queue.len());
-                (
-                    len,
-                    Some(p.queue_index),
-                    p.new_queue.clone(),
-                    p.new_context.clone(),
-                )
+                (len, Some(p.queue_index), p.new_queue.clone())
             }
-            None => (self.queue.len(), self.queue_index, None, None),
+            None => (self.queue.len(), self.queue_index, None),
         };
         if target_len == 0 {
             return;
@@ -2346,10 +2234,10 @@ impl RustCloudApp {
         };
         if let Some(list) = pending_list {
             if let Some(track) = list.get(prev).cloned() {
-                self.start_track_load(track, prev, Some(list), pending_ctx, PlayTrigger::Manual);
+                self.start_track_load(track, prev, Some(list));
             }
         } else {
-            self.play_queue_index_with_trigger(prev, PlayTrigger::Manual);
+            self.play_queue_index(prev);
         }
     }
 
@@ -2460,7 +2348,6 @@ impl RustCloudApp {
                                 track,
                                 queue_index: idx,
                                 new_queue: None,
-                                new_context: None,
                             });
                         }
                     }
@@ -2492,37 +2379,15 @@ impl RustCloudApp {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                AppEvent::AuthVerified {
-                    user,
-                    client_id,
-                    token,
-                    refresh_token,
-                } => {
+                AppEvent::AuthVerified { user, client_id } => {
                     self.auth_verifying = false;
-                    let mut should_save = false;
-                    if let Some(tok) = token {
-                        self.cfg.oauth_token = Some(tok);
-                        self.cfg.oauth_refresh_token = refresh_token;
-                        self.clear_recommendations_state();
-                        should_save = true;
-                    }
                     if let Some(cid) = client_id {
                         if self.cfg.client_id.as_deref() != Some(cid.as_str()) {
                             self.cfg.client_id = Some(cid);
-                            should_save = true;
-                        }
-                    }
-                    if should_save {
-                        if let Err(err) = self.cfg.save_to(&self.cfg_path) {
-                            let msg = match self.lang() {
-                                Language::En => format!("Failed to save session: {err}"),
-                                Language::Ru => format!("Не удалось сохранить сессию: {err}"),
-                            };
-                            self.push_error(msg);
+                            let _ = self.cfg.save_to(&self.cfg_path);
                         }
                     }
                     let uid = user.id;
-                    let analytics_id = user.analytics_id.clone();
                     let name = user.username.clone();
                     let user_changed = self.user.as_ref().map(|u| u.id) != Some(uid);
                     self.user = Some(user);
@@ -2534,7 +2399,6 @@ impl RustCloudApp {
                     let client = self.client.clone();
                     self.rt.spawn(async move {
                         client.set_user_id(Some(uid)).await;
-                        client.set_analytics_id(analytics_id).await;
                     });
                     let sign_msg = match self.lang() {
                         Language::En => format!("Signed in as {name}"),
@@ -2549,39 +2413,81 @@ impl RustCloudApp {
                         self.load_recommendations();
                     }
                 }
-                AppEvent::TokensRefreshed {
-                    oauth_token,
-                    oauth_refresh_token,
+                AppEvent::OAuthLoginUrlReady {
+                    auth_url,
+                    flow_gen,
                 } => {
-                    self.cfg.oauth_token = Some(oauth_token);
-                    if oauth_refresh_token.is_some() {
-                        self.cfg.oauth_refresh_token = oauth_refresh_token;
+                    if flow_gen != self.oauth_flow_gen {
+                        continue;
                     }
-                    let _ = self.cfg.save_to(&self.cfg_path);
+                    self.oauth_pending_url = Some(auth_url);
+                }
+                AppEvent::OAuthSessionCompleted {
+                    session_id,
+                    api_host,
+                    user,
+                    flow_gen,
+                } => {
+                    if flow_gen != self.oauth_flow_gen {
+                        continue;
+                    }
+                    self.cancel_browser_oauth_login();
+                    self.auth_verifying = false;
+                    self.cfg.oauth_session_id = Some(session_id.clone());
+                    self.cfg.oauth_api_host = Some(api_host.clone());
+                    if let Err(err) = self.cfg.save_to(&self.cfg_path) {
+                        let msg = match self.lang() {
+                            Language::En => format!("Failed to save OAuth session: {err}"),
+                            Language::Ru => format!("Не удалось сохранить OAuth-сессию: {err}"),
+                        };
+                        self.push_error(msg);
+                    }
+                    let uid = user.id;
+                    let name = user.username.clone();
+                    self.rt.block_on(async {
+                        self.client.set_oauth_session_id(Some(session_id)).await;
+                        self.client.set_oauth_api_host(Some(api_host)).await;
+                        self.client.set_user_id(Some(uid)).await;
+                    });
+                    self.user = Some(user);
+                    self.liked_track_ids.clear();
+                    self.clear_feed_state();
+                    self.clear_recommendations_state();
+                    let sign_msg = match self.lang() {
+                        Language::En => format!("Signed in as {name} (OAuth 2.1)"),
+                        Language::Ru => format!("Вы вошли как {name} (OAuth 2.1)"),
+                    };
+                    self.push_info(sign_msg);
+                    self.load_likes(false);
+                    self.load_playlists();
+                    if self.nav_tab == NavTab::Following {
+                        self.load_following_feed(false);
+                    } else if self.nav_tab == NavTab::ForYou {
+                        self.load_recommendations();
+                    }
                 }
                 AppEvent::AuthFailed {
                     error,
                     from_saved_session,
                 } => {
                     self.auth_verifying = false;
-                    if from_saved_session
-                        && (error.contains("401")
-                            || error.contains("Invalid oauth_token")
-                            || error.contains("invalid_grant"))
-                    {
-                        self.cfg.oauth_token = None;
-                        self.cfg.oauth_refresh_token = None;
+                    if !from_saved_session {
+                        self.cancel_browser_oauth_login();
+                    }
+                    if from_saved_session && error.contains("401") {
+                        self.cfg.oauth_session_id = None;
+                        self.cfg.oauth_api_host = None;
                         self.save_config();
                         let client = self.client.clone();
                         self.rt.spawn(async move {
-                            client.set_oauth_token(None).await;
-                            client.set_oauth_refresh_token(None).await;
+                            client.set_oauth_session_id(None).await;
+                            client.set_oauth_api_host(None).await;
                             client.set_user_id(None).await;
                         });
                         self.push_error(tr(
                             self.lang(),
-                            "Saved session expired — please sign in again",
-                            "Сохранённая сессия истекла — войдите заново",
+                            "Saved OAuth session expired — please sign in again",
+                            "Сохранённая OAuth-сессия истекла — войдите заново",
                         ));
                     } else {
                         let msg = match self.lang() {
@@ -2889,6 +2795,13 @@ impl RustCloudApp {
                         self.likes.extend(tracks);
                     } else {
                         self.likes = tracks;
+                        if self.nav_tab == NavTab::ForYou
+                            && self.rec_shelves.is_empty()
+                            && !self.rec_loading
+                            && !self.likes.is_empty()
+                        {
+                            self.load_recommendations();
+                        }
                     }
                     self.restamp_all_loaded_likes();
                 }
@@ -2898,25 +2811,6 @@ impl RustCloudApp {
                         self.liked_track_ids.insert(t.id);
                     }
                     self.restamp_all_loaded_likes();
-                }
-                AppEvent::PlayHistoryCleared => {
-                    self.history_clearing = false;
-                    self.history_clear_confirm = false;
-                    self.cloud_play_history.clear();
-                    self.rec_shelves.retain(|s| s.id != "play-history:contexts");
-                    self.push_info(tr(
-                        self.lang(),
-                        "SoundCloud listening history cleared",
-                        "История прослушиваний SoundCloud очищена",
-                    ));
-                }
-                AppEvent::PlayHistoryClearFailed(err) => {
-                    self.history_clearing = false;
-                    let msg = match self.lang() {
-                        Language::En => format!("Failed to clear history: {err}"),
-                        Language::Ru => format!("Не удалось очистить историю: {err}"),
-                    };
-                    self.push_error(msg);
                 }
                 AppEvent::LikesFailed(err) => {
                     self.likes_loading = false;
@@ -3292,11 +3186,7 @@ impl RustCloudApp {
                         }
                     }
                     if auto_play && !tracks.is_empty() {
-                        let ctx = self
-                            .find_recommended_playlist(playlist_id)
-                            .map(|rp| PlayContext::recommended_playlist(playlist_id, &rp.source))
-                            .unwrap_or_else(|| PlayContext::playlist(playlist_id));
-                        self.play_from_list_with_context(tracks, 0, ctx);
+                        self.play_from_list(tracks, 0);
                     }
                 }
                 AppEvent::RecommendedPlaylistTracksFailed { gen, error } => {
@@ -3508,8 +3398,6 @@ impl RustCloudApp {
                 self.navigate_profile_back();
             } else if self.nav_tab == NavTab::ForYou && self.rec_selected_playlist_id.is_some() {
                 self.close_recommended_playlist();
-            } else if self.nav_tab == NavTab::ForYou && self.history_clear_confirm {
-                self.history_clear_confirm = false;
             } else if self.nav_tab == NavTab::Playlists && self.selected_playlist_id.is_some() {
                 if self.rename_playlist_open {
                     self.rename_playlist_open = false;

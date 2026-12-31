@@ -1,4 +1,4 @@
-//! Following Feed fetcher & parser backed directly by SoundCloud `api-v2.soundcloud.com/stream`.
+//! Following feed fetcher & parser backed by the OAuth gateway (`/me/feed/tracks`).
 //!
 //! Designed for strict low-RAM operation: fetched strictly on demand (never on a timer),
 //! deduplicated across pages, and hard-capped at `MAX_FEED_ITEMS`.
@@ -9,17 +9,23 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use crate::api::catalog::{map_raw_track, normalize_nfc, RawTrackDto, RawUserDto};
-use crate::api::{SoundCloudClient, SC_API_V2};
+use crate::api::SoundCloudClient;
 use crate::models::{FeedItem, FeedPage, Track};
 
 pub const FEED_PAGE_SIZE: usize = 30;
 pub const MAX_FEED_ITEMS: usize = 200;
 
+const FEED_CURSOR_PREFIX: &str = "gw_feed_page:";
+const FOLLOWINGS_CURSOR_PREFIX: &str = "gw_followings_page:";
+
 #[derive(Debug, Deserialize)]
-struct DirectStreamPageResponse {
+struct GatewayFeedPageResponse {
     #[serde(default, deserialize_with = "crate::api::deserialize_null_default")]
     collection: Vec<serde_json::Value>,
-    next_href: Option<String>,
+    #[serde(default)]
+    page: usize,
+    #[serde(default)]
+    has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,8 +110,8 @@ fn extract_reposter_id(
     None
 }
 
-/// Parses heterogeneous SoundCloud feed entries (OAuth `/me/feed/tracks`, OAuth
-/// `/me/followings/tracks`, and Direct `api-v2` `/stream`) into compact `FeedItem`s.
+/// Parses heterogeneous feed entries (`/me/feed/tracks` activities and flat
+/// `/me/followings/tracks` tracks) into compact `FeedItem`s.
 /// Playlist activities and malformed stubs are skipped cleanly without failing the page.
 pub(crate) fn parse_feed_entries(entries: Vec<serde_json::Value>) -> Vec<FeedItem> {
     let mut out = Vec::with_capacity(entries.len());
@@ -205,25 +211,65 @@ pub fn append_dedup_capped(
 }
 
 impl SoundCloudClient {
-    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts).
+    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts)
+    /// via the OAuth 2.1 gateway (`/me/feed/tracks` with automatic fallback to `/me/followings/tracks`).
     /// Strictly on-demand; never invoked from a background timer.
     pub async fn fetch_following_feed(&self, next_href: Option<&str>) -> Result<FeedPage, String> {
-        if !self.has_direct_token().await {
-            return Err("Sign in to view your Following feed".to_string());
-        }
-
-        let url = match next_href {
-            Some(href) => href.to_string(),
-            None => format!(
-                "{SC_API_V2}/stream?limit={FEED_PAGE_SIZE}&linked_partitioning=1&access=playable,preview,blocked"
+        let (use_followings_fallback, page) = match next_href {
+            Some(href) if href.starts_with(FOLLOWINGS_CURSOR_PREFIX) => (
+                true,
+                href.trim_start_matches(FOLLOWINGS_CURSOR_PREFIX)
+                    .parse::<usize>()
+                    .unwrap_or(0),
             ),
+            Some(href) if href.starts_with(FEED_CURSOR_PREFIX) => (
+                false,
+                href.trim_start_matches(FEED_CURSOR_PREFIX)
+                    .parse::<usize>()
+                    .unwrap_or(0),
+            ),
+            _ => (false, 0),
         };
-        let resp: DirectStreamPageResponse = self.api_request_json(Method::GET, &url).await?;
+
+        let (resp, used_fallback) = if use_followings_fallback {
+            let path = format!("/me/followings/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+            let r: GatewayFeedPageResponse =
+                self.gateway_request_json(Method::GET, &path, None).await?;
+            (r, true)
+        } else {
+            let path = format!("/me/feed/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+            match self
+                .gateway_request_json::<GatewayFeedPageResponse>(Method::GET, &path, None)
+                .await
+            {
+                Ok(r) => (r, false),
+                Err(err) if page == 0 && err.contains("404") => {
+                    let fb_path =
+                        format!("/me/followings/tracks?limit={FEED_PAGE_SIZE}&page={page}");
+                    let r: GatewayFeedPageResponse = self
+                        .gateway_request_json(Method::GET, &fb_path, None)
+                        .await?;
+                    (r, true)
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
         let mut items = parse_feed_entries(resp.collection);
         self.hydrate_feed_tracks(&mut items).await;
+        let next_cursor = if resp.has_more {
+            let prefix = if used_fallback {
+                FOLLOWINGS_CURSOR_PREFIX
+            } else {
+                FEED_CURSOR_PREFIX
+            };
+            Some(format!("{prefix}{}", resp.page + 1))
+        } else {
+            None
+        };
         Ok(FeedPage {
             items,
-            next_href: resp.next_href,
+            next_href: next_cursor,
         })
     }
 
@@ -247,16 +293,13 @@ mod tests {
     fn sample_track(id: u64) -> Track {
         Track {
             id,
-            urn: format!("soundcloud:tracks:{id}"),
             title: format!("Track {id}"),
             artist: "Artist".to_string(),
             artist_id: Some(1),
-            artist_urn: Some("soundcloud:users:1".to_string()),
             artist_avatar_url: None,
             duration_ms: 120_000,
             artwork_url: None,
             permalink_url: None,
-            track_authorization: None,
             is_go_plus: false,
             liked: false,
             created_at: None,

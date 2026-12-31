@@ -6,7 +6,6 @@ use egui::{
 };
 
 use crate::api::feed::MAX_FEED_ITEMS;
-use crate::api::history::PlayContext;
 use crate::api::updates::{UpdateStatus, APP_VERSION};
 use crate::config::{Language, ThemeMode, CACHE_LIMIT_PRESETS_MB, MIN_WINDOW_OPACITY};
 use crate::i18n::{
@@ -31,18 +30,6 @@ use crate::ui::widgets::{
 };
 use crate::ui::RustCloudApp;
 
-const OAUTH_GUIDE_URL_EN: &str =
-    "https://github.com/wellymode/rustcloud/blob/main/docs/OAUTH_TOKEN_GUIDE.md";
-const OAUTH_GUIDE_URL_RU: &str =
-    "https://github.com/wellymode/rustcloud/blob/main/docs/OAUTH_TOKEN_GUIDE.md#как-получить-oauth_token-из-браузера";
-
-fn oauth_guide_url(lang: Language) -> &'static str {
-    match lang {
-        Language::En => OAUTH_GUIDE_URL_EN,
-        Language::Ru => OAUTH_GUIDE_URL_RU,
-    }
-}
-
 pub fn show_recommendations(
     app: &mut RustCloudApp,
     ui: &mut Ui,
@@ -50,7 +37,7 @@ pub fn show_recommendations(
     pal: &Palette,
 ) {
     let lang = app.lang();
-    let has_direct_token = app.user.is_some();
+    let is_signed_in = app.user.is_some();
 
     // ── Recommended Mix / Album / Playlist Detail View ─────────────────────────
     if app.for_you_tab == ForYouTab::MoreOfWhatYouLike {
@@ -75,8 +62,7 @@ pub fn show_recommendations(
                 let mut copy_pl_url: Option<String> = None;
                 let mut open_creator: Option<u64> = None;
                 let pl_share_url = pl.share_url();
-                let is_regular_sc_pl =
-                    rec.source == RecommendedPlaylistSource::SoundCloudPlaylist;
+                let is_regular_sc_pl = rec.source.is_regular_soundcloud_playlist();
                 let is_owned = app.is_owned_cloud_playlist(&pl);
                 let is_saved = app.is_playlist_saved(pl.id);
                 let save_busy = app.is_playlist_like_busy(pl.id);
@@ -223,8 +209,7 @@ pub fn show_recommendations(
                     app.create_cloud_playlist(&pl.title, false, pl.tracks.clone());
                 }
                 if play_all && !pl.tracks.is_empty() {
-                    let play_ctx = PlayContext::recommended_playlist(pl.id, &rec.source);
-                    app.play_from_list_with_context(pl.tracks.clone(), 0, play_ctx);
+                    app.play_from_list(pl.tracks.clone(), 0);
                 }
 
                 if pl.tracks.is_empty() {
@@ -303,8 +288,7 @@ pub fn show_recommendations(
                     });
 
                 if let Some(idx) = play_idx {
-                    let play_ctx = PlayContext::recommended_playlist(pl.id, &rec.source);
-                    app.play_from_list_with_context(pl.tracks, idx, play_ctx);
+                    app.play_from_list(pl.tracks, idx);
                 }
                 if let Some((tid, liked)) = toggle_like {
                     app.toggle_like(tid, liked);
@@ -348,7 +332,7 @@ pub fn show_recommendations(
         ForYouTab::RecentlyPlayed => {
             let meta = if recent_len > 0 {
                 format!("SoundCloud · {}", count_tracks(lang, recent_len))
-            } else if app.rec_loading && has_direct_token {
+            } else if app.rec_loading && is_signed_in {
                 tr(lang, "Loading...", "Загрузка...").to_string()
             } else {
                 String::new()
@@ -360,13 +344,12 @@ pub fn show_recommendations(
 
     let mut trigger_refresh = false;
     let mut trigger_play_history = false;
-    let mut trigger_clear_history = false;
 
     let sel_tab = match app.for_you_tab {
         ForYouTab::MoreOfWhatYouLike => 0,
         ForYouTab::RecentlyPlayed => 1,
     };
-    let has_history = has_direct_token && recent_len > 0;
+    let has_history = is_signed_in && recent_len > 0;
 
     egui::Frame::NONE
         .fill(pal.bg_inner_header)
@@ -377,7 +360,7 @@ pub fn show_recommendations(
                 tr(lang, "Recently played", "Недавно"),
             ];
             let narrow = ui.available_width() < 540.0;
-            let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab, confirm: &mut bool| {
+            let show_subtab = |ui: &mut Ui, tab: &mut ForYouTab| {
                 if let Some(next) =
                     segmented_option(ui, "for_you_subtab", &subtab_labels, sel_tab, pal)
                 {
@@ -385,13 +368,12 @@ pub fn show_recommendations(
                         1 => ForYouTab::RecentlyPlayed,
                         _ => ForYouTab::MoreOfWhatYouLike,
                     };
-                    *confirm = false;
                 }
             };
 
             if narrow {
-                show_subtab(ui, &mut app.for_you_tab, &mut app.history_clear_confirm);
-                if has_direct_token {
+                show_subtab(ui, &mut app.for_you_tab);
+                if is_signed_in {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -432,55 +414,14 @@ pub fn show_recommendations(
                                 {
                                     trigger_refresh = true;
                                 }
-                                if has_history {
-                                    if app.history_clear_confirm {
-                                        if ui_button(
-                                            ui,
-                                            tr(lang, "Confirm clear", "Подтвердить"),
-                                            false,
-                                            true,
-                                            32.0,
-                                            pal,
-                                        )
-                                        .clicked()
-                                            && !app.history_clearing
-                                        {
-                                            trigger_clear_history = true;
-                                        }
-                                        if ui_button(
-                                            ui,
-                                            tr(lang, "Cancel", "Отмена"),
-                                            false,
-                                            false,
-                                            32.0,
-                                            pal,
-                                        )
-                                        .clicked()
-                                        {
-                                            app.history_clear_confirm = false;
-                                        }
-                                    } else {
-                                        let clr_lbl = if app.history_clearing {
-                                            tr(lang, "Clearing...", "Очистка...")
-                                        } else {
-                                            tr(lang, "Clear history", "Очистить")
-                                        };
-                                        if ui_button(ui, clr_lbl, false, false, 32.0, pal)
-                                            .clicked()
-                                            && !app.history_clearing
-                                        {
-                                            app.history_clear_confirm = true;
-                                        }
-                                    }
-                                }
                             }
                         }
                     });
                 }
             } else {
                 ui.horizontal(|ui| {
-                    show_subtab(ui, &mut app.for_you_tab, &mut app.history_clear_confirm);
-                    if has_direct_token {
+                    show_subtab(ui, &mut app.for_you_tab);
+                    if is_signed_in {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             match app.for_you_tab {
@@ -497,47 +438,6 @@ pub fn show_recommendations(
                                     }
                                 }
                                 ForYouTab::RecentlyPlayed => {
-                                    if has_history {
-                                        if app.history_clear_confirm {
-                                            if ui_button(
-                                                ui,
-                                                tr(lang, "Cancel", "Отмена"),
-                                                false,
-                                                false,
-                                                32.0,
-                                                pal,
-                                            )
-                                            .clicked()
-                                            {
-                                                app.history_clear_confirm = false;
-                                            }
-                                            if ui_button(
-                                                ui,
-                                                tr(lang, "Confirm clear", "Подтвердить"),
-                                                false,
-                                                true,
-                                                32.0,
-                                                pal,
-                                            )
-                                            .clicked()
-                                                && !app.history_clearing
-                                            {
-                                                trigger_clear_history = true;
-                                            }
-                                        } else {
-                                            let clr_lbl = if app.history_clearing {
-                                                tr(lang, "Clearing...", "Очистка...")
-                                            } else {
-                                                tr(lang, "Clear history", "Очистить")
-                                            };
-                                            if ui_button(ui, clr_lbl, false, false, 32.0, pal)
-                                                .clicked()
-                                                && !app.history_clearing
-                                            {
-                                                app.history_clear_confirm = true;
-                                            }
-                                        }
-                                    }
                                     let lbl = if app.rec_loading {
                                         tr(lang, "Loading...", "Загрузка...")
                                     } else {
@@ -570,21 +470,17 @@ pub fn show_recommendations(
         });
 
     if trigger_refresh {
-        app.history_clear_confirm = false;
         app.load_recommendations();
-    }
-    if trigger_clear_history {
-        app.clear_cloud_play_history();
     }
     if trigger_play_history {
         let list = app.cloud_play_history.clone();
         if !list.is_empty() {
-            app.play_from_list_with_context(list, 0, PlayContext::history());
+            app.play_from_list(list, 0);
         }
     }
 
-    // ── Cookie oauth_token required gate (for both cloud Home & cloud History) ─
-    if !has_direct_token {
+    // ── OAuth 2.1 required gate ────────────────────────────────────────────────
+    if !is_signed_in {
         if app.auth_verifying {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
@@ -615,8 +511,8 @@ pub fn show_recommendations(
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "Sign in with SoundCloud cookie (oauth_token)",
-                                "Войдите через cookie SoundCloud (oauth_token)",
+                                "Sign in with SoundCloud",
+                                "Войдите через SoundCloud",
                             ))
                             .font(semibold(14.0))
                             .color(TEXT_PRIMARY),
@@ -625,115 +521,86 @@ pub fn show_recommendations(
                         let desc = match app.for_you_tab {
                             ForYouTab::MoreOfWhatYouLike => tr(
                                 lang,
-                                "Your native SoundCloud Home shelves (Get back to it, Mixed for you, albums, and mixes) sync straight from your SoundCloud account via oauth_token.",
-                                "Оригинальные полки SoundCloud (Get back to it, Mixed for you, альбомы и миксы) загружаются напрямую из вашего облачного аккаунта SoundCloud через oauth_token.",
+                                "Sign in on soundcloud.com to load your mixes, likes, playlists and history.",
+                                "Войдите на soundcloud.com, чтобы загрузить свои миксы, лайки, плейлисты и историю.",
                             ),
                             ForYouTab::RecentlyPlayed => tr(
                                 lang,
-                                "Your cloud listening history from SoundCloud (web, mobile, and RustCloud) syncs directly via oauth_token with zero local history files.",
-                                "Облачная история прослушиваний SoundCloud (из браузера, телефона и RustCloud) синхронизируется напрямую через oauth_token без локальных файлов.",
+                                "Sign in on soundcloud.com to see your listening history.",
+                                "Войдите на soundcloud.com, чтобы видеть историю прослушиваний.",
                             ),
                         };
                         ui.label(RichText::new(desc).font(regular(12.0)).color(TEXT_MUTED));
                         ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let w = (ui.available_width() - 96.0).max(120.0);
-                            let resp = styled_text_input(
-                                ui,
-                                "for_you_token_input",
-                                &mut app.token_input,
-                                tr(
+
+                        if app.oauth_in_progress {
+                            ui.label(
+                                RichText::new(tr(
                                     lang,
-                                    "oauth_token, Cookie-Editor JSON, or cURL",
-                                    "oauth_token, JSON из Cookie-Editor или cURL",
-                                ),
-                                w,
-                                32.0,
-                                false,
-                                None,
-                                true,
-                                pal,
+                                    "Waiting for approval in your browser...",
+                                    "Ожидаем подтверждения входа в браузере...",
+                                ))
+                                .font(semibold(12.0))
+                                .color(pal.accent),
                             );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui_button(
-                                ui,
-                                tr(lang, "Sign in", "Войти"),
-                                true,
-                                false,
-                                32.0,
-                                pal,
-                            )
-                            .clicked()
-                                || enter
-                            {
-                                app.submit_manual_token();
-                            }
-                        });
-                        ui.add_space(8.0);
-                        let rt_w = ui.available_width().max(120.0);
-                        let rt_resp = styled_text_input(
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                if let Some(ref url) = app.oauth_pending_url.clone() {
+                                    if ui_button(
+                                        ui,
+                                        tr(lang, "Open link again", "Открыть ссылку снова"),
+                                        false,
+                                        false,
+                                        32.0,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = webbrowser::open(url);
+                                    }
+                                    if ui_button(
+                                        ui,
+                                        tr(lang, "Copy link", "Скопировать ссылку"),
+                                        false,
+                                        false,
+                                        32.0,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.copy_link(ctx, url);
+                                    }
+                                }
+                                if ui_button(
+                                    ui,
+                                    tr(lang, "Cancel", "Отмена"),
+                                    false,
+                                    false,
+                                    32.0,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    app.cancel_browser_oauth_login();
+                                }
+                            });
+                        } else if ui_button(
                             ui,
-                            "for_you_refresh_token_input",
-                            &mut app.refresh_token_input,
                             tr(
                                 lang,
-                                "oauth_refresh_token (optional — keeps session alive)",
-                                "oauth_refresh_token (опционально — чтобы сессия не слетала)",
+                                "Sign in with SoundCloud",
+                                "Войти через SoundCloud",
                             ),
-                            rt_w,
-                            30.0,
-                            false,
-                            None,
                             true,
+                            false,
+                            32.0,
                             pal,
-                        );
-                        if rt_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            app.submit_manual_token();
+                        )
+                        .clicked()
+                        {
+                            app.start_browser_oauth_login();
                         }
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "Tip: pasting Cookie-Editor JSON or Copy as cURL extracts both oauth_token and oauth_refresh_token automatically.",
-                                "Совет: вставка JSON из Cookie-Editor или Copy as cURL автоматически извлекает оба cookie (oauth_token + oauth_refresh_token).",
-                            ))
-                            .font(regular(11.0))
-                            .color(TEXT_MUTED),
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            if ui_button(
-                                ui,
-                                tr(
-                                    lang,
-                                    "How to get oauth_token (GitHub guide)",
-                                    "Как получить oauth_token (гайд на GitHub)",
-                                ),
-                                false,
-                                false,
-                                32.0,
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                let _ = webbrowser::open(oauth_guide_url(lang));
-                            }
-                            if ui_button(
-                                ui,
-                                tr(lang, "Account settings", "Настройки аккаунта"),
-                                false,
-                                false,
-                                32.0,
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                app.nav_tab = crate::models::NavTab::Settings;
-                            }
-                        });
                     });
                 });
         });
@@ -844,7 +711,7 @@ pub fn show_recommendations(
             });
 
         if let Some(idx) = play_idx {
-            app.play_from_list_with_context(recent_tracks, idx, PlayContext::history());
+            app.play_from_list(recent_tracks, idx);
         }
         if let Some((tid, liked)) = toggle_like {
             app.toggle_like(tid, liked);
@@ -1108,6 +975,7 @@ pub fn show_recommendations(
                                                     } else if matches!(
                                                         rec.source,
                                                         RecommendedPlaylistSource::SystemPlaylist { .. }
+                                                            | RecommendedPlaylistSource::TrackSeededMix { .. }
                                                     ) {
                                                         tr(lang, "Mix", "Микс")
                                                     } else {
@@ -1332,7 +1200,7 @@ pub fn show_recommendations(
         app.open_recommended_playlist(pl_id, auto_play);
     }
     if let Some(track) = play_single_track {
-        app.play_from_list_with_context(vec![track], 0, PlayContext::homepage());
+        app.play_from_list(vec![track], 0);
     }
     if let Some(aid) = open_artist {
         app.open_artist(aid);
@@ -1736,7 +1604,7 @@ pub fn show_search(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal
 
     if let Some(idx) = play_idx {
         let list = app.search_results.clone();
-        app.play_from_list_with_context(list, idx, PlayContext::search());
+        app.play_from_list(list, idx);
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -1958,7 +1826,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             .iter()
             .map(|&i| app.feed_items[i].track.clone())
             .collect();
-        app.play_from_list_with_context(list, 0, PlayContext::following());
+        app.play_from_list(list, 0);
     }
 
     if visible_indices.is_empty() {
@@ -2131,7 +1999,7 @@ pub fn show_following(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
             .iter()
             .map(|&i| app.feed_items[i].track.clone())
             .collect();
-        app.play_from_list_with_context(list, display_idx, PlayContext::following());
+        app.play_from_list(list, display_idx);
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -2264,7 +2132,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
     };
 
     if trigger_play_all && !filtered.is_empty() {
-        app.play_from_list_with_context(filtered.clone(), 0, PlayContext::likes());
+        app.play_from_list(filtered.clone(), 0);
     }
 
     if filtered.is_empty() {
@@ -2380,7 +2248,7 @@ pub fn show_likes(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, pal:
         });
 
     if let Some(idx) = play_idx {
-        app.play_from_list_with_context(filtered, idx, PlayContext::likes());
+        app.play_from_list(filtered, idx);
     }
     if let Some((tid, liked)) = toggle_like {
         app.toggle_like(tid, liked);
@@ -2631,7 +2499,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 app.rename_playlist_open = false;
             }
             if play_all && !pl.tracks.is_empty() {
-                app.play_from_list_with_context(pl.tracks.clone(), 0, PlayContext::playlist(pl.id));
+                app.play_from_list(pl.tracks.clone(), 0);
             }
 
             if pl.tracks.is_empty() {
@@ -2770,7 +2638,7 @@ pub fn show_playlists(app: &mut RustCloudApp, ui: &mut Ui, ctx: &egui::Context, 
                 });
 
             if let Some(idx) = play_idx {
-                app.play_from_list_with_context(pl.tracks, idx, PlayContext::playlist(pl.id));
+                app.play_from_list(pl.tracks, idx);
             }
             if let Some((tid, liked)) = toggle_like {
                 app.toggle_like(tid, liked);
@@ -3477,24 +3345,13 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                     settings_section_label(ui, tr(lang, "Account", "Аккаунт"), false);
                     settings_card(ui, content_w, pal, |ui| {
                         if let Some(user) = app.user.clone() {
-                            let auto_refresh = app.has_refresh_token();
-                            let acct_sub = if auto_refresh {
-                                tr(
-                                    lang,
-                                    "Browser cookie · auto-refresh active · Windows DPAPI",
-                                    "Cookie браузера · автообновление активно · Windows DPAPI",
-                                )
-                            } else {
-                                tr(
-                                    lang,
-                                    "Browser cookie · Windows DPAPI (add oauth_refresh_token for auto-refresh)",
-                                    "Cookie браузера · Windows DPAPI (добавьте oauth_refresh_token для автообновления)",
-                                )
-                            };
                             setting_row(
                                 ui,
                                 &user.username,
-                                Some(acct_sub),
+                                Some(&match lang {
+                                    Language::En => format!("Signed in through {}", app.gateway_host()),
+                                    Language::Ru => format!("Вход через {}", app.gateway_host()),
+                                }),
                                 156.0,
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3515,49 +3372,6 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     }
                                 },
                             );
-                            if !auto_refresh {
-                                card_divider(ui, pal);
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(16, 12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let w = (ui.available_width() - 108.0).max(120.0);
-                                            let resp = styled_text_input(
-                                                ui,
-                                                "attach_refresh_token_input",
-                                                &mut app.refresh_token_input,
-                                                tr(
-                                                    lang,
-                                                    "Paste oauth_refresh_token or Cookie-Editor JSON",
-                                                    "Вставьте oauth_refresh_token или Cookie-Editor JSON",
-                                                ),
-                                                w,
-                                                30.0,
-                                                false,
-                                                None,
-                                                true,
-                                                pal,
-                                            );
-                                            let enter = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            if ui_button(
-                                                ui,
-                                                tr(lang, "Save", "Сохранить"),
-                                                false,
-                                                false,
-                                                30.0,
-                                                pal,
-                                            )
-                                            .clicked()
-                                                || enter
-                                            {
-                                                app.attach_refresh_token();
-                                            }
-                                        });
-                                    });
-                            }
                         } else if app.auth_verifying {
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::same(16))
@@ -3581,8 +3395,8 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     ui.label(
                                         RichText::new(tr(
                                             lang,
-                                            "Sign in with SoundCloud cookie (oauth_token)",
-                                            "Войти через cookie SoundCloud (oauth_token)",
+                                            "Sign in with SoundCloud",
+                                            "Войти через SoundCloud",
                                         ))
                                         .font(semibold(13.0))
                                         .color(TEXT_PRIMARY),
@@ -3591,123 +3405,105 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     ui.label(
                                         RichText::new(tr(
                                             lang,
-                                            "Direct SoundCloud connection — zero third-party gateways. Syncs Home shelves, listening history, Likes, Following, Playlists, and Go+.",
-                                            "Прямое подключение к SoundCloud без сторонних шлюзов. Синхронизирует главную, историю прослушиваний, лайки, подписки, плейлисты и Go+.",
+                                            "You sign in on soundcloud.com. The gateway is a third-party server: it keeps the SoundCloud token and passes on likes, playlists, the feed and your plays.",
+                                            "Вход проходит на soundcloud.com. Шлюз — сторонний сервер: он хранит токен SoundCloud и передаёт лайки, плейлисты, ленту и прослушивания.",
                                         ))
                                         .font(regular(12.0))
                                         .color(TEXT_SECONDARY),
                                     );
                                     ui.add_space(12.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        let w = (ui.available_width() - 96.0).max(120.0);
-                                        let resp = styled_text_input(
-                                            ui,
-                                            "manual_token_input",
-                                            &mut app.token_input,
-                                            tr(
+                                    gateway_picker(ui, app, lang, pal);
+                                    ui.add_space(12.0);
+                                    if app.oauth_in_progress {
+                                        ui.label(
+                                            RichText::new(tr(
                                                 lang,
-                                                "oauth_token, Cookie-Editor JSON, or cURL",
-                                                "oauth_token, JSON из Cookie-Editor или cURL",
-                                            ),
-                                            w,
-                                            32.0,
-                                            false,
-                                            None,
-                                            true,
-                                            pal,
+                                                "Waiting for approval in your browser...",
+                                                "Ожидаем подтверждения входа в браузере...",
+                                            ))
+                                            .font(semibold(12.0))
+                                            .color(pal.accent),
                                         );
-                                        let enter = resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if ui_button(
-                                            ui,
-                                            tr(lang, "Sign in", "Войти"),
-                                            true,
-                                            false,
-                                            32.0,
-                                            pal,
-                                        )
-                                        .clicked()
-                                            || enter
-                                        {
-                                            app.submit_manual_token();
-                                        }
-                                    });
-                                    ui.add_space(8.0);
-                                    let rt_w = ui.available_width().max(120.0);
-                                    let rt_resp = styled_text_input(
-                                        ui,
-                                        "manual_refresh_token_input",
-                                        &mut app.refresh_token_input,
-                                        tr(
-                                            lang,
-                                            "oauth_refresh_token (optional — keeps session alive)",
-                                            "oauth_refresh_token (опционально — чтобы сессия не слетала)",
-                                        ),
-                                        rt_w,
-                                        30.0,
-                                        false,
-                                        None,
-                                        true,
-                                        pal,
-                                    );
-                                    if rt_resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        app.submit_manual_token();
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(tr(
-                                            lang,
-                                            "Paste Cookie-Editor JSON or Copy as cURL to auto-extract both oauth_token and oauth_refresh_token.",
-                                            "Вставьте JSON из Cookie-Editor или Copy as cURL — оба cookie (oauth_token + oauth_refresh_token) извлекутся автоматически.",
-                                        ))
-                                        .font(regular(11.0))
-                                        .color(TEXT_MUTED),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                                        if ui_button(
-                                            ui,
-                                            tr(
-                                                lang,
-                                                "How to get oauth_token (GitHub guide)",
-                                                "Как получить oauth_token (гайд на GitHub)",
-                                            ),
-                                            false,
-                                            false,
-                                            32.0,
-                                            pal,
-                                        )
-                                        .on_hover_text(tr(
-                                            lang,
-                                            "Step-by-step illustrated guide for Chrome, Edge, Brave, Opera, Firefox, Zen, and Safari",
-                                            "Пошаговый гайд с картинками для Chrome, Edge, Brave, Opera, Firefox, Zen и Safari",
-                                        ))
-                                        .clicked()
-                                        {
-                                            let _ = webbrowser::open(oauth_guide_url(lang));
-                                        }
-                                        if app.has_direct_token()
-                                            && ui_button(
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                            if let Some(ref url) = app.oauth_pending_url.clone() {
+                                                if ui_button(
+                                                    ui,
+                                                    tr(lang, "Open link again", "Открыть снова"),
+                                                    false,
+                                                    false,
+                                                    32.0,
+                                                    pal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    let _ = webbrowser::open(url);
+                                                }
+                                                if ui_button(
+                                                    ui,
+                                                    tr(lang, "Copy link", "Скопировать ссылку"),
+                                                    false,
+                                                    false,
+                                                    32.0,
+                                                    pal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    app.copy_link(ui.ctx(), url);
+                                                }
+                                            }
+                                            if ui_button(
                                                 ui,
-                                                tr(
-                                                    lang,
-                                                    "Retry saved session",
-                                                    "Повторить сохранённый вход",
-                                                ),
+                                                tr(lang, "Cancel", "Отмена"),
                                                 false,
                                                 false,
                                                 32.0,
                                                 pal,
                                             )
                                             .clicked()
-                                        {
-                                            app.verify_session();
-                                        }
-                                    });
+                                            {
+                                                app.cancel_browser_oauth_login();
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                            if ui_button(
+                                                ui,
+                                                tr(
+                                                    lang,
+                                                    "Sign in with SoundCloud",
+                                                    "Войти через SoundCloud",
+                                                ),
+                                                true,
+                                                false,
+                                                32.0,
+                                                pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                app.start_browser_oauth_login();
+                                            }
+                                            if app.has_oauth_session()
+                                                && ui_button(
+                                                    ui,
+                                                    tr(
+                                                        lang,
+                                                        "Retry saved session",
+                                                        "Повторить сохранённый вход",
+                                                    ),
+                                                    false,
+                                                    false,
+                                                    32.0,
+                                                    pal,
+                                                )
+                                                .clicked()
+                                            {
+                                                app.verify_session();
+                                            }
+                                        });
+                                    }
                                 });
                         }
                     });
@@ -4273,4 +4069,39 @@ fn setting_row(
             );
             control(&mut right_ui);
         });
+}
+
+/// Chooses which gateway the next sign-in goes through; they support different features.
+fn gateway_picker(ui: &mut Ui, app: &mut RustCloudApp, lang: Language, pal: &Palette) {
+    let custom = app.cfg.custom_oauth_api_host.clone();
+    let alt = crate::api::FALLBACK_OAUTH_API_HOSTS[0];
+    let alt_selected = custom.as_deref() == Some(alt);
+    let default_selected = custom.is_none();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for (host, value, selected) in [
+            (crate::api::MOTLY_AUTH_API_HOST, None, default_selected),
+            (alt, Some(alt), alt_selected),
+        ] {
+            let label = host.trim_start_matches("https://");
+            if ui_button(ui, label, selected, false, 32.0, pal).clicked() && !selected {
+                app.choose_gateway(value);
+            }
+        }
+    });
+    ui.add_space(8.0);
+    let note = if alt_selected {
+        tr(
+            lang,
+            "Creates, edits and saves playlists. Feed without reposts, no mixes or cloud history.",
+            "Создаёт, меняет и сохраняет плейлисты. Лента без репостов, нет миксов и облачной истории.",
+        )
+    } else {
+        tr(
+            lang,
+            "Feed, mixes and cloud history. Playlists are read-only.",
+            "Лента, миксы и облачная история. Плейлисты только для чтения.",
+        )
+    };
+    ui.label(RichText::new(note).font(regular(12.0)).color(TEXT_MUTED));
 }

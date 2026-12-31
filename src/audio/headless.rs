@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::api::history::{PlayContext, PlayTrigger, TrackPlaybackMeta};
 use crate::api::SoundCloudClient;
 use crate::audio::engine::{AudioEngine, PlayTrackRequest};
 use crate::audio::media_keys::{MediaAction, MediaController};
@@ -56,7 +55,6 @@ pub struct HeadlessSnapshot {
 struct SharedInner {
     queue: Vec<Track>,
     queue_index: Option<usize>,
-    play_context: PlayContext,
     shuffle: bool,
     shuffle_rng: u64,
     repeat: RepeatMode,
@@ -72,7 +70,6 @@ impl Default for SharedInner {
         Self {
             queue: Vec::new(),
             queue_index: None,
-            play_context: PlayContext::default(),
             shuffle: false,
             shuffle_rng: 0x9E37_79B9_7F4A_7C15,
             repeat: RepeatMode::Off,
@@ -154,7 +151,6 @@ impl HeadlessController {
         &self,
         queue: &[Track],
         queue_index: Option<usize>,
-        play_context: &PlayContext,
         shuffle: bool,
         repeat: RepeatMode,
         prefer_hq: bool,
@@ -166,7 +162,6 @@ impl HeadlessController {
         g.queue.clear();
         g.queue.extend_from_slice(queue);
         g.queue_index = queue_index;
-        g.play_context = play_context.clone();
         g.shuffle = shuffle;
         g.repeat = repeat;
         g.prefer_hq = prefer_hq;
@@ -220,7 +215,7 @@ fn handle_bg_action(
                 let now_playing = audio.toggle_pause();
                 media.set_playback(now_playing, snap.position_secs);
             } else {
-                play_index_locked(state, 0, PlayTrigger::Manual, client, audio, media);
+                play_index_locked(state, 0, client, audio, media);
             }
         }
         BgAction::SeekTo(secs) => {
@@ -249,29 +244,28 @@ fn handle_bg_action(
                 }
             };
             if let Some(idx) = next_idx {
-                play_index_locked(state, idx, PlayTrigger::Manual, client, audio, media);
+                play_index_locked(state, idx, client, audio, media);
             }
         }
         BgAction::AudioEnded => {
-            let (next_idx, trigger) = {
+            let next_idx = {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 if g.queue.is_empty() {
-                    (None, PlayTrigger::Auto)
+                    None
                 } else if g.repeat == RepeatMode::One {
-                    (g.queue_index, PlayTrigger::Repeat)
+                    g.queue_index
                 } else if g.shuffle {
-                    (g.next_shuffle_index(), PlayTrigger::Auto)
+                    g.next_shuffle_index()
                 } else {
-                    let idx = match g.queue_index {
+                    match g.queue_index {
                         Some(i) if i + 1 < g.queue.len() => Some(i + 1),
                         _ if g.repeat == RepeatMode::All => Some(0),
                         _ => None,
-                    };
-                    (idx, PlayTrigger::Auto)
+                    }
                 }
             };
             if let Some(idx) = next_idx {
-                play_index_locked(state, idx, trigger, client, audio, media);
+                play_index_locked(state, idx, client, audio, media);
             } else {
                 media.set_playback(false, 0.0);
             }
@@ -295,7 +289,7 @@ fn handle_bg_action(
                 }
             };
             if let Some(idx) = prev_idx {
-                play_index_locked(state, idx, PlayTrigger::Manual, client, audio, media);
+                play_index_locked(state, idx, client, audio, media);
             }
         }
     }
@@ -304,12 +298,11 @@ fn handle_bg_action(
 fn play_index_locked(
     state: &Arc<Mutex<SharedInner>>,
     idx: usize,
-    trigger: PlayTrigger,
     client: &SoundCloudClient,
     audio: &AudioEngine,
     media: &MediaController,
 ) {
-    let (track, play_context, prefer_hq, cache_limit_mb) = {
+    let (track, prefer_hq, cache_limit_mb) = {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(track) = g.queue.get(idx).cloned() else {
             return;
@@ -317,18 +310,12 @@ fn play_index_locked(
         g.queue_index = Some(idx);
         g.is_buffering = true;
         g.dirty = true;
-        (
-            track,
-            g.play_context.for_position(idx, trigger),
-            g.prefer_hq,
-            g.cache_limit_mb,
-        )
+        (track, g.prefer_hq, g.cache_limit_mb)
     };
 
     media.set_metadata(&track.title, &track.artist, track.duration_ms as f64 / 1000.0);
     media.set_playback(true, 0.0);
 
-    let track_meta = TrackPlaybackMeta::from_track(&track);
     let gen = audio.play_track(
         client.clone(),
         PlayTrackRequest {
@@ -336,8 +323,6 @@ fn play_index_locked(
             duration_hint_ms: track.duration_ms,
             prefer_hq,
             cache_limit_mb,
-            track_meta,
-            play_context,
         },
     );
 
