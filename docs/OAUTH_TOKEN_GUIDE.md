@@ -1,187 +1,71 @@
-<a id="how-to-get-your-soundcloud-oauth_token"></a>
-# How to Get Your SoundCloud `oauth_token` & `oauth_refresh_token`
+# Signing in
 
-[Русская версия](#как-получить-oauth_token-из-браузера)
+[Русская версия](#вход-в-аккаунт)
 
-RustCloud connects directly to `api-v2.soundcloud.com` using your browser's SoundCloud cookies to load your exact **SoundCloud Home** shelves (*Get back to it*, *Mixed for you*, *Daily Drops*, albums, mixes, cloud *Recently played*), *Following*, *Likes*, *Playlists*, and *Go+* streams.
+RustCloud signs in through your browser. There are no cookies or tokens to copy.
 
-Copy **both** cookies so your session stays signed in automatically:
-- **`oauth_token`** — required for API requests (modern SoundCloud web JWT tokens expire in **~1 hour**).
-- **`oauth_refresh_token`** — recommended; lets RustCloud automatically renew `oauth_token` before expiry so your session lasts **weeks/months** instead of 1 hour.
+1. Open **Settings → Account** (or **For you**) and click **Sign in with SoundCloud**.
+2. Your browser opens soundcloud.com. Sign in there and allow access.
+3. Return to RustCloud. It finishes signing in on its own.
 
-> **Recommended: Use an Incognito / Private window (prevents session conflicts)**  
-> SoundCloud uses **single-use rotating** `oauth_refresh_token` cookies. If you copy cookies from your main browser and keep using `soundcloud.com` there, whichever refreshes first (your browser or RustCloud) invalidates the other's refresh token.  
-> **Best practice:** sign in to [soundcloud.com](https://soundcloud.com) in a **new Incognito / Private window**, copy both `oauth_token` and `oauth_refresh_token`, paste them into RustCloud, and **simply close the incognito window** *(do not click Sign out)*. That way only RustCloud owns the refresh chain.
+## Gateways
 
-> **Why manual copy instead of reading browser databases?**  
-> RustCloud never reads or touches your browser's `Cookies` files on disk — keeping your browser security intact and avoiding antivirus false positives. Copying both cookies from DevTools takes ~20 seconds and works in every browser (including Chrome / Edge / Brave with `v20` App-Bound Encryption).
+SoundCloud requires a registered app for sign-in, so RustCloud goes through a third-party OAuth gateway. The gateway holds your SoundCloud token and forwards requests for likes, playlists, the feed, and streams. RustCloud never sees your password; it stores only the gateway session ID, encrypted with Windows DPAPI.
 
-> **Security:** Both tokens are encrypted locally on disk using **Windows DPAPI** (`CryptProtectData`), tied strictly to your Windows user account, and sent **only** to official SoundCloud servers (`api-v2.soundcloud.com`, `secure.soundcloud.com`, `soundcloud.com`). Never share your tokens with anyone.
+You can choose the gateway in **Settings → Account** before signing in:
 
----
+| Gateway | Likes, follows, streaming | Feed | Mixes and history | Create, edit, and save playlists |
+| --- | --- | --- | --- | --- |
+| `motlysuana.org` (default) | Yes | Yes | Yes | No |
+| `api.scdinternal.site` | Yes | Without reposts | No | Yes |
 
-## Method 1 — Chrome, Edge, Brave, Opera, Vivaldi, Arc, Yandex, Helium (Chromium)
+If the selected gateway does not respond during sign-in, RustCloud tries the others. **Settings → Account** shows which one you are signed in through.
 
-![Chromium DevTools Cookies](images/chromium-devtools-cookies.jpg)
+Search, artist profiles, and public playlists use SoundCloud's public API and also work without signing in.
 
-1. Open [soundcloud.com](https://soundcloud.com) (ideally in an **Incognito** window) and sign in.
-2. Press **`F12`** (or `Ctrl + Shift + I`) to open **DevTools**.
-3. Open the **`Application`** tab (if hidden, click `>>` on the DevTools top bar).
-4. In the left sidebar, expand **`Storage` → `Cookies`** and click **`https://soundcloud.com`**.
-5. Find **`oauth_token`**, click the row, copy its value from the **`Cookie Value`** box at the bottom (`Ctrl + C`), and paste it into the **first field** in RustCloud.
-6. In the same cookie table, find **`oauth_refresh_token`**, copy its **`Cookie Value`** (`Ctrl + C`), and paste it into the **second field** in RustCloud.
-7. If you used an Incognito window, simply **close** the window without clicking *Sign out*.
+## Listening history on soundcloud.com
 
----
+When you play a track, RustCloud asks the gateway for its stream, and the gateway requests it from SoundCloud on behalf of your account. That request is the only play signal available to the app: gateways have no separate way to write listening history. Downloads send it only when a track has no public stream.
 
-## Method 2 — Firefox, Zen, LibreWolf, Floorp, Waterfox
+## Signing out
 
-![Firefox DevTools Cookies](images/firefox-devtools-cookies.jpg)
+**Settings → Account → Sign out** ends the gateway session. You can also revoke access in your SoundCloud account settings.
 
-1. Open [soundcloud.com](https://soundcloud.com) (ideally in a **Private** window) and sign in.
-2. Press **`F12`** (or `Shift + F9` to jump straight to Storage).
-3. Open the **`Storage`** tab.
-4. Expand **`Cookies`** on the left and select **`https://soundcloud.com`**.
-5. Locate **`oauth_token`**, double-click its **`Value`**, press **`Ctrl + C`**, and paste it into the **first field** in RustCloud.
-6. Locate **`oauth_refresh_token`** in the same list, copy its **`Value`**, and paste it into the **second field** in RustCloud.
-7. If you used a Private window, simply **close** it without clicking *Sign out*.
+> The cookie-based sign-in from v1.1.3 has been removed. Its guide is kept [under the v1.1.3 tag](https://github.com/wellymode/rustcloud/blob/v1.1.3/docs/OAUTH_TOKEN_GUIDE.md).
 
 ---
 
-## Method 3 — One-Paste Export via Cookie-Editor (Copies Both at Once)
+# Вход в аккаунт
 
-If you use the **Cookie-Editor** browser extension:
+[English version](#signing-in)
 
-1. Open [soundcloud.com](https://soundcloud.com) while signed in (ideally in an Incognito/Private window with Cookie-Editor allowed in private mode).
-2. Click the **Cookie-Editor** extension icon → **`Export`** → **`Export as JSON`**.
-3. Paste the entire JSON into the **first field** in RustCloud — RustCloud automatically extracts **both** `oauth_token` and `oauth_refresh_token` (including `HttpOnly` cookies) in one paste.
+RustCloud входит через браузер. Копировать куки и токены не нужно.
 
----
+1. Откройте **Настройки → Аккаунт** (или **Для вас**) и нажмите **«Войти через SoundCloud»**.
+2. В браузере откроется soundcloud.com. Войдите и разрешите доступ.
+3. Вернитесь в RustCloud: вход завершится сам.
 
-## Method 4 — Universal Fallback (`Copy as cURL` — Any Browser, Including Safari)
+## Шлюзы
 
-![Network Copy as cURL](images/network-copy-curl.jpg)
+Для входа SoundCloud требует зарегистрированное приложение, поэтому RustCloud работает через сторонний OAuth-шлюз. Шлюз хранит ваш токен SoundCloud и передаёт запросы лайков, плейлистов, ленты и стримов. Пароль RustCloud не видит; на диске лежит только идентификатор сессии шлюза, зашифрованный через Windows DPAPI.
 
-Works in **every** browser without hunting through cookie tables:
+Шлюз выбирается в **Настройки → Аккаунт** до входа:
 
-1. Open [soundcloud.com/discover](https://soundcloud.com/discover) and press **`F12`**.
-2. Switch to the **`Network`** tab and reload the page (`F5`).
-3. Find the main page request to **`soundcloud.com`** (for example `discover` at the top of the list — its `Cookie:` header includes **both** `oauth_token` and `oauth_refresh_token`), right-click it → **`Copy`** → **`Copy as cURL`** (or `Copy Request Headers`).
-   - *Note:* Copying an `api-v2.soundcloud.com` request also works, though it usually contains only `oauth_token` (without `oauth_refresh_token`).
-4. Paste the entire copied snippet straight into the **first field** in RustCloud — RustCloud's smart parser automatically extracts both tokens and discards everything else.
+| Шлюз | Лайки, подписки, стримы | Лента | Миксы и история | Создание, изменение и сохранение плейлистов |
+| --- | --- | --- | --- | --- |
+| `motlysuana.org` (по умолчанию) | Да | Да | Да | Нет |
+| `api.scdinternal.site` | Да | Без репостов | Нет | Да |
 
----
+Если выбранный шлюз не отвечает при входе, RustCloud пробует остальные. Через какой из них выполнен вход, видно в **Настройки → Аккаунт**.
 
-## Final Step — Paste into RustCloud
+Поиск, профили артистов и публичные плейлисты берутся из публичного API SoundCloud и работают без входа.
 
-![Paste into RustCloud](images/rustcloud-paste-token.jpg)
+## История прослушиваний на soundcloud.com
 
-1. Open RustCloud → **`For you`** (or **`Settings` → `Account`**).
-2. Paste `oauth_token` (or full Cookie-Editor JSON / `Copy as cURL`) into **`oauth_token, Cookie-Editor JSON, or cURL`**.
-3. If you copied the two cookies separately from DevTools, paste `oauth_refresh_token` into **`oauth_refresh_token (optional — keeps session alive)`**.
-4. Click **`Sign in`** (or press `Enter`).
+При воспроизведении RustCloud запрашивает стрим у шлюза, а шлюз — у SoundCloud от имени вашего аккаунта. Других способов сообщить о прослушивании у приложения нет: отдельной записи в историю шлюзы не дают. При скачивании он отправляется, только если у трека нет публичного стрима.
 
-> **Already signed in with only `oauth_token`?**  
-> You don't need to sign out — open **`Settings` → `Account`** and paste `oauth_refresh_token` (or Cookie-Editor JSON) to enable automatic session renewal immediately.
+## Выход
 
-RustCloud accepts any of these formats automatically:
-- Separate **`oauth_token`** + **`oauth_refresh_token`** values from DevTools
-- **Cookie-Editor JSON** export (auto-extracts both)
-- Full **`Copy as cURL`** or `Cookie: ...` header (auto-extracts both when present)
-- Netscape **`cookies.txt`** export (auto-extracts both)
-- `Authorization: OAuth ...` header or raw `oauth_token`
+**Настройки → Аккаунт → Выйти** завершает сессию на шлюзе. Доступ можно отозвать и в настройках аккаунта SoundCloud.
 
----
-
-<a id="как-получить-oauth_token-из-браузера"></a>
-# Как получить `oauth_token` и `oauth_refresh_token` из браузера
-
-[English version](#how-to-get-your-soundcloud-oauth_token)
-
-RustCloud подключается напрямую к `api-v2.soundcloud.com` по вашим cookie SoundCloud, чтобы загружать оригинальную главную страницу (**Get back to it**, **Mixed for you**, **Daily Drops**, альбомы, миксы, облачную историю прослушиваний), **Подписки**, **Лайки**, **Плейлисты** и **Go+**.
-
-Лучше копировать сразу **оба** cookie, чтобы сессия не слетала:
-- **`oauth_token`** — основной токен для запросов к API (современные веб-токены JWT от SoundCloud живут **~1 час**).
-- **`oauth_refresh_token`** — рекомендуется; позволяет RustCloud автоматически обновлять `oauth_token` до истечения срока, благодаря чему сессия держится **неделями и месяцами**, а не 1 час.
-
-> **Совет: войдите через окно Инкогнито (чтобы сессия не конфликтовала с браузером)**  
-> У SoundCloud `oauth_refresh_token` **одноразовый (с ротацией)**. Если скопировать куки из основного браузера и продолжать сидеть в нём на `soundcloud.com`, то при первом же обновлении токена в браузере (или в RustCloud) старый refresh-токен у второго клиента перестанет работать.  
-> **Как сделать идеально:** откройте [soundcloud.com](https://soundcloud.com) в **окне Инкогнито / Приватном окне**, войдите в аккаунт, скопируйте оба cookie (`oauth_token` и `oauth_refresh_token`), вставьте их в RustCloud и **просто закройте окно инкогнито** *(не нажимая «Выйти»)*. Тогда цепочкой обновления токенов будет владеть только RustCloud.
-
-> **Почему копирование вручную, а не чтение базы браузера?**  
-> RustCloud принципиально не лезет в файлы `Cookies` ваших браузеров на диске — это безопаснее, не вызывает ложных срабатываний антивирусов и работает в абсолютно любом браузере (включая Chrome / Edge / Brave с шифрованием `v20`). Скопировать оба cookie из DevTools занимает ~20 секунд.
-
-> **Безопасность:** оба токена шифруются локально на диске средствами **Windows DPAPI** (`CryptProtectData`), привязаны только к вашей учётной записи Windows и отправляются **исключительно** на официальные серверы SoundCloud (`api-v2.soundcloud.com`, `secure.soundcloud.com`, `soundcloud.com`). Никому не передавайте свои токены.
-
----
-
-## Способ 1 — Chrome, Edge, Brave, Opera, Vivaldi, Arc, Яндекс, Helium (Chromium)
-
-![Chromium DevTools Cookies](images/chromium-devtools-cookies.jpg)
-
-1. Откройте [soundcloud.com](https://soundcloud.com) (желательно в **окне Инкогнито**) и войдите в аккаунт.
-2. Нажмите **`F12`** (или `Ctrl + Shift + I`), чтобы открыть **DevTools**.
-3. Перейдите на вкладку **`Application`** / **`Приложение`** (если её не видно, нажмите `>>` на верхней панели DevTools).
-4. В левом меню раскройте **`Storage` → `Cookies`** (**Хранилище → Файлы cookie**) и выберите **`https://soundcloud.com`**.
-5. Найдите строку **`oauth_token`**, скопируйте значение из поля **`Cookie Value`** внизу (`Ctrl + C`) и вставьте в **первое поле** в RustCloud.
-6. В этой же таблице найдите строку **`oauth_refresh_token`**, скопируйте её **`Cookie Value`** (`Ctrl + C`) и вставьте во **второе поле** в RustCloud.
-7. Если использовали окно Инкогнито — просто **закройте** его, не нажимая *Выйти*.
-
----
-
-## Способ 2 — Firefox, Zen, LibreWolf, Floorp, Waterfox
-
-![Firefox DevTools Cookies](images/firefox-devtools-cookies.jpg)
-
-1. Откройте [soundcloud.com](https://soundcloud.com) (желательно в **Приватном окне**) и войдите в аккаунт.
-2. Нажмите **`F12`** (или `Shift + F9` для быстрого перехода в Хранилище).
-3. Перейдите на вкладку **`Storage`** / **`Хранилище`**.
-4. Раскройте **`Cookies`** (**Куки**) слева и выберите **`https://soundcloud.com`**.
-5. Найдите **`oauth_token`**, дважды кликните по значению (`Value`), нажмите **`Ctrl + C`** и вставьте в **первое поле** в RustCloud.
-6. Найдите **`oauth_refresh_token`** в том же списке, скопируйте его значение и вставьте во **второе поле** в RustCloud.
-7. Если использовали Приватное окно — просто **закройте** его, не нажимая *Выйти*.
-
----
-
-## Способ 3 — Вставка в один клик через Cookie-Editor (сразу оба cookie)
-
-Если у вас установлено расширение **Cookie-Editor**:
-
-1. Откройте [soundcloud.com](https://soundcloud.com) в авторизованном аккаунте (лучше в Инкогнито с разрешением для Cookie-Editor).
-2. Нажмите на иконку **Cookie-Editor** → **`Export`** → **`Export as JSON`**.
-3. Вставьте весь JSON в **первое поле** в RustCloud — парсер сам извлечёт **оба** cookie (`oauth_token` и `oauth_refresh_token`, включая `HttpOnly`) за одну вставку.
-
----
-
-## Способ 4 — Универсальный (`Copy as cURL` — любой браузер, включая Safari)
-
-![Network Copy as cURL](images/network-copy-curl.jpg)
-
-Работает в **абсолютно любом** браузере, даже не заходя в таблицу куки:
-
-1. Откройте [soundcloud.com/discover](https://soundcloud.com/discover) и нажмите **`F12`**.
-2. Откройте вкладку **`Network`** / **`Сеть`** и обновите страницу (`F5`).
-3. Найдите основной запрос самой страницы к **`soundcloud.com`** (например `discover` в самом верху списка — в его заголовке `Cookie:` передаются **оба** `oauth_token` и `oauth_refresh_token`), нажмите по нему правой кнопкой мыши → **`Copy`** → **`Copy as cURL`** (**Копировать → Копировать как cURL**).
-   - *Примечание:* запрос к `api-v2.soundcloud.com` тоже подойдёт, но в нём обычно есть только `oauth_token` (без `oauth_refresh_token`).
-4. Вставьте весь скопированный текст прямо в **первое поле** в RustCloud — умный парсер сам вытащит оба токена и отбросит всё лишнее.
-
----
-
-## Финальный шаг — вставка в RustCloud
-
-![Вставка токена в RustCloud](images/rustcloud-paste-token.jpg)
-
-1. Откройте RustCloud → вкладку **«Для вас»** (или **«Настройки» → «Аккаунт»**).
-2. Вставьте `oauth_token` (или полный JSON из Cookie-Editor / `Copy as cURL`) в поле **«oauth_token, JSON из Cookie-Editor или cURL»**.
-3. Если копировали куки по отдельности из DevTools, вставьте `oauth_refresh_token` в поле **«oauth_refresh_token (опционально — чтобы сессия не слетала)»**.
-4. Нажмите **«Войти»** (или `Enter`).
-
-> **Уже вошли раньше только с `oauth_token`?**  
-> Выходить из аккаунта не нужно — откройте **«Настройки» → «Аккаунт»** и вставьте `oauth_refresh_token` (или JSON из Cookie-Editor), чтобы сразу включить автообновление сессии.
-
-RustCloud автоматически распознаёт любой формат:
-- Отдельные значения **`oauth_token`** + **`oauth_refresh_token`** из DevTools
-- Экспорт **JSON из Cookie-Editor** (извлекает оба автоматически)
-- Полный **`Copy as cURL`** или заголовок `Cookie: ...` (извлекает оба, если есть в заголовке)
-- Файл Netscape **`cookies.txt`** (извлекает оба автоматически)
-- Заголовок `Authorization: OAuth ...` или чистый `oauth_token`
+> Вход по куки из v1.1.3 удалён. Старая инструкция осталась [под тегом v1.1.3](https://github.com/wellymode/rustcloud/blob/v1.1.3/docs/OAUTH_TOKEN_GUIDE.md#как-получить-oauth_token-из-браузера).
