@@ -495,11 +495,14 @@ impl SoundCloudClient {
         Ok((tracks, has_more))
     }
 
-    /// One page of the listener's likes, newest first. `cursor` is the page number to continue from.
+    /// One page of the listener's likes, newest first. `cursor` comes from the previous page.
     pub async fn fetch_likes(
         &self,
         cursor: Option<&str>,
     ) -> Result<(Vec<Track>, Option<String>), String> {
+        if self.is_direct() {
+            return self.direct_likes(cursor).await;
+        }
         let page = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
         let path = format!("/me/likes/tracks?limit=50&page={page}");
         let resp: GatewayPage<serde_json::Value> =
@@ -516,6 +519,9 @@ impl SoundCloudClient {
 
     /// Ids of the listener's likes beyond the loaded page, so hearts are right everywhere.
     pub async fn fetch_liked_track_ids(&self) -> Result<HashSet<u64>, String> {
+        if self.is_direct() {
+            return self.direct_liked_track_ids().await;
+        }
         let mut ids = HashSet::new();
         for page in 0..MAX_LIKED_ID_PAGES {
             let path = format!("/me/likes/tracks?limit=200&page={page}");
@@ -539,6 +545,9 @@ impl SoundCloudClient {
     }
 
     pub async fn set_track_liked(&self, track_id: u64, liked: bool) -> Result<(), String> {
+        if self.is_direct() {
+            return self.direct_set_track_liked(track_id, liked).await;
+        }
         let path = format!("/likes/tracks/soundcloud%3Atracks%3A{track_id}");
         let method = if liked { Method::POST } else { Method::DELETE };
         self.gateway_send_empty(method, &path).await
@@ -546,6 +555,9 @@ impl SoundCloudClient {
 
     /// Saves or removes someone else's playlist or album.
     pub async fn set_playlist_liked(&self, playlist_id: u64, liked: bool) -> Result<(), String> {
+        if self.is_direct() {
+            return self.direct_set_playlist_liked(playlist_id, liked).await;
+        }
         let path = format!("/likes/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
         let method = if liked { Method::POST } else { Method::DELETE };
         self.gateway_send_empty(method, &path)
@@ -577,6 +589,9 @@ impl SoundCloudClient {
 
     /// The listener's own and saved playlists.
     pub async fn fetch_playlists(&self) -> Result<Vec<Playlist>, String> {
+        if self.is_direct() {
+            return self.direct_playlists().await;
+        }
         let (own, liked) = tokio::join!(
             self.fetch_gateway_playlists("/me/playlists"),
             self.fetch_gateway_playlists("/me/likes/playlists"),
@@ -593,8 +608,8 @@ impl SoundCloudClient {
         Ok(map_playlists_from_dtos(raw))
     }
 
-    /// Loads a playlist with every track. Public ones come from api-v2 in one request plus stub
-    /// lookups; private ones are only visible to their owner through the gateway.
+    /// Loads a playlist with every track from api-v2: one request plus stub lookups. Behind a
+    /// gateway, private playlists are only visible through that gateway.
     pub async fn fetch_playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, String> {
         let url = format!(
             "{SC_API_V2}/playlists/{playlist_id}?representation=full&access=playable,preview,blocked"
@@ -635,7 +650,7 @@ impl SoundCloudClient {
         Ok(out)
     }
 
-    /// Creates a cloud SoundCloud playlist via the active OAuth gateway (if supported).
+    /// Creates a playlist on SoundCloud. Not every gateway supports this.
     pub async fn create_soundcloud_playlist(
         &self,
         title: &str,
@@ -647,6 +662,11 @@ impl SoundCloudClient {
             return Err("Playlist name cannot be empty".to_string());
         }
         let sharing = if sharing == "public" { "public" } else { "private" };
+        if self.is_direct() {
+            return self
+                .direct_create_playlist(clean_title, sharing, track_ids)
+                .await;
+        }
         let track_urns: Vec<serde_json::Value> = track_ids
             .iter()
             .map(|id| serde_json::json!({ "urn": format!("soundcloud:tracks:{id}") }))
@@ -674,6 +694,9 @@ impl SoundCloudClient {
         playlist_id: u64,
         edit: &PlaylistEdit,
     ) -> Result<(), String> {
+        if self.is_direct() {
+            return self.direct_edit_playlist_tracks(playlist_id, edit).await;
+        }
         let path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}/tracks");
         self.gateway_send(Method::POST, &path, Some(&edit.body()))
             .await
@@ -690,8 +713,11 @@ impl SoundCloudClient {
         if clean.is_empty() {
             return Err("Playlist name cannot be empty".to_string());
         }
-        let path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
         let body = serde_json::json!({ "playlist": { "title": clean } });
+        if self.is_direct() {
+            return self.direct_update_playlist(playlist_id, &body).await;
+        }
+        let path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
         self.gateway_send(Method::PUT, &path, Some(&body))
             .await
             .map(|_| ())
@@ -699,6 +725,9 @@ impl SoundCloudClient {
     }
 
     pub async fn delete_soundcloud_playlist(&self, playlist_id: u64) -> Result<(), String> {
+        if self.is_direct() {
+            return self.direct_delete_playlist(playlist_id).await;
+        }
         let path = format!("/playlists/soundcloud%3Aplaylists%3A{playlist_id}");
         self.gateway_send_empty(Method::DELETE, &path)
             .await
@@ -753,10 +782,27 @@ impl PlaylistEdit {
             }
         }
     }
+
+    /// The whole list after this change. Tracks missing from a new order are kept at the end:
+    /// the app does not see every track that is in the playlist.
+    pub(crate) fn apply(&self, current: &[u64]) -> Vec<u64> {
+        let mut ids = current.to_vec();
+        match self {
+            Self::Add(id) if ids.contains(id) => {}
+            Self::Add(id) => ids.push(*id),
+            Self::Remove(id) => ids.retain(|other| other != id),
+            Self::Order(order) => {
+                ids.retain(|id| !order.contains(id));
+                ids.splice(0..0, order.iter().copied());
+            }
+        }
+        ids
+    }
 }
 
 /// Not every gateway has playlist write routes; the UI turns this into a readable hint.
 pub const PLAYLIST_WRITE_UNSUPPORTED: &str = "Playlist editing is not supported by this gateway";
+pub const PLAYLIST_WRITE_CAPTCHA: &str = "SoundCloud asked for a CAPTCHA";
 
 fn playlist_write_err(err: String) -> String {
     if err.starts_with("HTTP 404") || err.starts_with("HTTP 405") {
@@ -829,6 +875,20 @@ mod tests {
             pls[0].share_url().as_deref(),
             Some("https://soundcloud.com/dj/sets/late-night-cloud")
         );
+    }
+
+    #[test]
+    fn playlist_edits_never_lose_tracks_the_app_cannot_see() {
+        let current = [1, 2, 99, 3];
+        assert_eq!(PlaylistEdit::Add(4).apply(&current), [1, 2, 99, 3, 4]);
+        assert_eq!(PlaylistEdit::Add(2).apply(&current), current);
+        assert_eq!(PlaylistEdit::Remove(2).apply(&current), [1, 99, 3]);
+        assert_eq!(
+            PlaylistEdit::Order(vec![3, 1, 2]).apply(&current),
+            [3, 1, 2, 99]
+        );
+        // One of two copies removed: the order decides which one stays.
+        assert_eq!(PlaylistEdit::Order(vec![2, 1]).apply(&[1, 2, 1]), [2, 1]);
     }
 
     #[test]

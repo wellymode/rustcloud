@@ -1,4 +1,4 @@
-//! Following feed fetcher & parser backed by the OAuth gateway (`/me/feed/tracks`).
+//! Following feed fetcher & parser: `api-v2` (`/stream`) or the OAuth gateway (`/me/feed/tracks`).
 //!
 //! Designed for strict low-RAM operation: fetched strictly on demand (never on a timer),
 //! deduplicated across pages, and hard-capped at `MAX_FEED_ITEMS`.
@@ -211,10 +211,15 @@ pub fn append_dedup_capped(
 }
 
 impl SoundCloudClient {
-    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts)
-    /// via the OAuth 2.1 gateway (`/me/feed/tracks` with automatic fallback to `/me/followings/tracks`).
+    /// Fetches one page of the signed-in user's Following Feed (uploads + reposts). Gateways serve
+    /// it as `/me/feed/tracks`, with automatic fallback to `/me/followings/tracks`.
     /// Strictly on-demand; never invoked from a background timer.
     pub async fn fetch_following_feed(&self, next_href: Option<&str>) -> Result<FeedPage, String> {
+        if self.is_direct() {
+            let (mut items, next_href) = self.direct_following_feed(next_href).await?;
+            self.hydrate_feed_tracks(&mut items).await;
+            return Ok(FeedPage { items, next_href });
+        }
         let (use_followings_fallback, page) = match next_href {
             Some(href) if href.starts_with(FOLLOWINGS_CURSOR_PREFIX) => (
                 true,

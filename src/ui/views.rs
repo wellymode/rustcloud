@@ -479,7 +479,7 @@ pub fn show_recommendations(
         }
     }
 
-    // ── OAuth 2.1 required gate ────────────────────────────────────────────────
+    // ── Sign-in gate ───────────────────────────────────────────────────────────
     if !is_signed_in {
         if app.auth_verifying {
             ui.add_space(48.0);
@@ -599,7 +599,7 @@ pub fn show_recommendations(
                         )
                         .clicked()
                         {
-                            app.start_browser_oauth_login();
+                            app.start_sign_in();
                         }
                     });
                 });
@@ -3348,10 +3348,7 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                             setting_row(
                                 ui,
                                 &user.username,
-                                Some(&match lang {
-                                    Language::En => format!("Signed in through {}", app.gateway_host()),
-                                    Language::Ru => format!("Вход через {}", app.gateway_host()),
-                                }),
+                                Some(&app.session_route_label()),
                                 156.0,
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3405,14 +3402,14 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                     ui.label(
                                         RichText::new(tr(
                                             lang,
-                                            "You sign in on soundcloud.com. The gateway is a third-party server: it keeps the SoundCloud token and passes on likes, playlists, the feed and your plays.",
-                                            "Вход проходит на soundcloud.com. Шлюз — сторонний сервер: он хранит токен SoundCloud и передаёт лайки, плейлисты, ленту и прослушивания.",
+                                            "You sign in on soundcloud.com, and RustCloud never sees your password. Choose how it connects to your account:",
+                                            "Вход проходит на soundcloud.com, пароль RustCloud не видит. Выберите, как подключаться к аккаунту:",
                                         ))
                                         .font(regular(12.0))
                                         .color(TEXT_SECONDARY),
                                     );
                                     ui.add_space(12.0);
-                                    gateway_picker(ui, app, lang, pal);
+                                    sign_in_route_picker(ui, app, lang, pal);
                                     ui.add_space(12.0);
                                     if app.oauth_in_progress {
                                         ui.label(
@@ -3483,9 +3480,9 @@ pub fn show_settings(app: &mut RustCloudApp, ui: &mut Ui, pal: &Palette) {
                                             )
                                             .clicked()
                                             {
-                                                app.start_browser_oauth_login();
+                                                app.start_sign_in();
                                             }
-                                            if app.has_oauth_session()
+                                            if app.has_saved_session()
                                                 && ui_button(
                                                     ui,
                                                     tr(
@@ -4071,14 +4068,18 @@ fn setting_row(
         });
 }
 
-/// Chooses which gateway the next sign-in goes through; they support different features.
-fn gateway_picker(ui: &mut Ui, app: &mut RustCloudApp, lang: Language, pal: &Palette) {
-    let custom = app.cfg.custom_oauth_api_host.clone();
+/// Chooses how the next sign-in connects: directly or through one of the gateways.
+fn sign_in_route_picker(ui: &mut Ui, app: &mut RustCloudApp, lang: Language, pal: &Palette) {
+    let direct = app.cfg.direct_sign_in;
     let alt = crate::api::FALLBACK_OAUTH_API_HOSTS[0];
-    let alt_selected = custom.as_deref() == Some(alt);
-    let default_selected = custom.is_none();
+    let alt_selected = !direct && app.cfg.custom_oauth_api_host.as_deref() == Some(alt);
+    let default_selected = !direct && app.cfg.custom_oauth_api_host.is_none();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let direct_label = tr(lang, "Directly", "Напрямую");
+        if ui_button(ui, direct_label, direct, false, 32.0, pal).clicked() && !direct {
+            app.choose_direct_sign_in();
+        }
         for (host, value, selected) in [
             (crate::api::MOTLY_AUTH_API_HOST, None, default_selected),
             (alt, Some(alt), alt_selected),
@@ -4090,17 +4091,23 @@ fn gateway_picker(ui: &mut Ui, app: &mut RustCloudApp, lang: Language, pal: &Pal
         }
     });
     ui.add_space(8.0);
-    let note = if alt_selected {
+    let note = if direct {
         tr(
             lang,
-            "Creates, edits and saves playlists. Feed without reposts, no mixes or cloud history.",
-            "Создаёт, меняет и сохраняет плейлисты. Лента без репостов, нет миксов и облачной истории.",
+            "No third-party server. A separate browser window opens for sign-in and closes by itself. The session is kept on this computer, encrypted, and renews itself.",
+            "Без сторонних серверов. Для входа откроется отдельное окно браузера и само закроется. Сессия хранится на этом компьютере в зашифрованном виде и продлевается сама.",
+        )
+    } else if alt_selected {
+        tr(
+            lang,
+            "Third-party server that keeps your SoundCloud token. Creates, edits and saves playlists. Feed without reposts, no mixes or cloud history.",
+            "Сторонний сервер, который хранит ваш токен SoundCloud. Создаёт, меняет и сохраняет плейлисты. Лента без репостов, нет миксов и облачной истории.",
         )
     } else {
         tr(
             lang,
-            "Feed, mixes and cloud history. Playlists are read-only.",
-            "Лента, миксы и облачная история. Плейлисты только для чтения.",
+            "Third-party server that keeps your SoundCloud token. Feed, mixes and cloud history. Playlists are read-only.",
+            "Сторонний сервер, который хранит ваш токен SoundCloud. Лента, миксы и облачная история. Плейлисты только для чтения.",
         )
     };
     ui.label(RichText::new(note).font(regular(12.0)).color(TEXT_MUTED));

@@ -222,6 +222,9 @@ impl SoundCloudClient {
         if my_id == user_id {
             return false;
         }
+        if self.is_direct() {
+            return self.direct_is_following(my_id, user_id).await;
+        }
         let path =
             format!("/users/soundcloud%3Ausers%3A{my_id}/followings/soundcloud%3Ausers%3A{user_id}");
         self.gateway_request_json::<bool>(Method::GET, &path, None)
@@ -319,6 +322,9 @@ impl SoundCloudClient {
         target_user_id: u64,
         follow: bool,
     ) -> Result<(), String> {
+        if self.is_direct() {
+            return self.direct_set_user_followed(target_user_id, follow).await;
+        }
         let method = if follow { Method::PUT } else { Method::DELETE };
         let path = format!("/me/followings/soundcloud%3Ausers%3A{target_user_id}");
         self.gateway_send_empty(method, &path).await

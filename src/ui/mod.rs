@@ -55,6 +55,10 @@ use crate::ui::theme::{
 
 const SEARCH_PAGE_SIZE: usize = 25;
 const LYRICS_CACHE_CAPACITY: usize = 32;
+/// Kept apart from `config.json`: the session renews itself at any moment, and a settings save
+/// must never write an older token back.
+const WEB_SESSION_FILE: &str = "web_session.dat";
+const LOGIN_PROFILE_DIR: &str = "login-profile";
 
 struct PendingTrackLoad {
     generation: u64,
@@ -91,6 +95,7 @@ pub struct RustCloudApp {
     pub oauth_pending_url: Option<String>,
     oauth_cancel: Option<Arc<AtomicBool>>,
     oauth_flow_gen: u64,
+    browser_login: Option<std::thread::JoinHandle<()>>,
 
     // Search
     pub search_mode: SearchMode,
@@ -270,8 +275,19 @@ impl RustCloudApp {
             }
         });
 
-        let client = SoundCloudClient::new(cfg.client_id.clone())
-            .expect("HTTP client initialization failed");
+        // Normally gone already; a crash during sign-in would leave its cookies behind.
+        let _ = std::fs::remove_dir_all(cfg_path.with_file_name(LOGIN_PROFILE_DIR));
+        let client =
+            SoundCloudClient::new(cfg.client_id.clone(), cfg_path.with_file_name(WEB_SESSION_FILE))
+                .expect("HTTP client initialization failed");
+        {
+            let tx = event_tx.clone();
+            let wake = wake_ui.clone();
+            client.web.on_ended(move || {
+                let _ = tx.send(AppEvent::WebSessionEnded);
+                wake();
+            });
+        }
         rt.block_on(async {
             client
                 .set_oauth_session_id(cfg.oauth_session_id.clone())
@@ -375,6 +391,7 @@ impl RustCloudApp {
             oauth_pending_url: None,
             oauth_cancel: None,
             oauth_flow_gen: 0,
+            browser_login: None,
             search_mode: SearchMode::Tracks,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -489,7 +506,7 @@ impl RustCloudApp {
             last_winit_blur: winit_blur,
         };
 
-        if app.has_oauth_session() {
+        if app.has_saved_session() {
             app.verify_session();
         }
         app
@@ -499,8 +516,8 @@ impl RustCloudApp {
         self.cfg.language
     }
 
-    pub fn has_oauth_session(&self) -> bool {
-        self.cfg.oauth_session_id.is_some()
+    pub fn has_saved_session(&self) -> bool {
+        self.client.is_direct() || self.cfg.oauth_session_id.is_some()
     }
 
     pub fn set_language(&mut self, lang: Language) {
@@ -596,6 +613,13 @@ impl RustCloudApp {
                 self.lang(),
                 "this gateway cannot edit playlists. Sign out and pick the other one in Settings, Account",
                 "этот шлюз не умеет менять плейлисты. Выйдите и выберите другой в настройках, раздел «Аккаунт»",
+            )
+            .to_string()
+        } else if err == crate::api::catalog::PLAYLIST_WRITE_CAPTCHA {
+            tr(
+                self.lang(),
+                "SoundCloud wants a CAPTCHA for this. Make the change on soundcloud.com, then refresh Playlists",
+                "SoundCloud требует для этого капчу. Сделайте это на soundcloud.com и обновите плейлисты",
             )
             .to_string()
         } else {
@@ -830,7 +854,7 @@ impl RustCloudApp {
     }
 
     pub fn verify_session(&mut self) {
-        if !self.has_oauth_session() {
+        if !self.has_saved_session() {
             return;
         }
         self.auth_verifying = true;
@@ -857,7 +881,8 @@ impl RustCloudApp {
         });
     }
 
-    pub fn start_browser_oauth_login(&mut self) {
+    /// Starts the sign-in chosen in Settings, Account.
+    pub fn start_sign_in(&mut self) {
         self.cancel_browser_oauth_login();
         self.oauth_flow_gen = self.oauth_flow_gen.wrapping_add(1);
         let flow_gen = self.oauth_flow_gen;
@@ -865,7 +890,75 @@ impl RustCloudApp {
         self.oauth_cancel = Some(cancel.clone());
         self.oauth_in_progress = true;
         self.oauth_pending_url = None;
+        if self.cfg.direct_sign_in {
+            self.start_direct_login(flow_gen, cancel);
+        } else {
+            self.start_gateway_login(flow_gen, cancel);
+        }
+    }
 
+    fn start_direct_login(&mut self, flow_gen: u64, cancel: Arc<AtomicBool>) {
+        use crate::api::browser_login::{sign_in, LoginError};
+
+        let lang = self.lang();
+        let previous = self.browser_login.take();
+        let profile_dir = self.cfg_path.with_file_name(LOGIN_PROFILE_DIR);
+        let client = self.client.clone();
+        let rt = self.rt.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui.clone();
+        let spawned = std::thread::Builder::new()
+            .name("browser-login".into())
+            .spawn(move || {
+                // A cancelled window may still be closing, and both use the same profile folder.
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
+                let result = sign_in(&profile_dir, &cancel);
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let event = match result {
+                    Err(LoginError::Cancelled) => return,
+                    Err(e) => AppEvent::AuthFailed {
+                        error: e.message(lang),
+                        from_saved_session: false,
+                    },
+                    Ok(tokens) => {
+                        let save_error = client.web.install(tokens).err();
+                        match rt.block_on(client.verify_session_and_fetch_me()) {
+                            Ok(user) => AppEvent::WebSessionReady {
+                                user,
+                                save_error,
+                                flow_gen,
+                            },
+                            Err(error) => AppEvent::AuthFailed {
+                                error,
+                                from_saved_session: false,
+                            },
+                        }
+                    }
+                };
+                let _ = tx.send(event);
+                wake();
+            });
+        match spawned {
+            Ok(handle) => {
+                self.browser_login = Some(handle);
+                self.push_info(tr(
+                    lang,
+                    "Opening a separate sign-in window...",
+                    "Открываем отдельное окно для входа...",
+                ));
+            }
+            Err(e) => {
+                self.cancel_browser_oauth_login();
+                self.push_error(e.to_string());
+            }
+        }
+    }
+
+    fn start_gateway_login(&mut self, flow_gen: u64, cancel: Arc<AtomicBool>) {
         let http = self.client.gateway_http().clone();
         let custom_host = self.cfg.custom_oauth_api_host.clone();
         let tx = self.event_tx.clone();
@@ -888,19 +981,39 @@ impl RustCloudApp {
         ));
     }
 
-    /// Host of the gateway that holds (or will hold) this account's SoundCloud session.
-    pub fn gateway_host(&self) -> &str {
-        self.cfg
+    /// How the current session reaches SoundCloud, for the account row in Settings.
+    pub fn session_route_label(&self) -> String {
+        if self.client.is_direct() {
+            return tr(
+                self.lang(),
+                "Signed in directly, without a gateway",
+                "Вход напрямую, без шлюза",
+            )
+            .to_string();
+        }
+        let host = self
+            .cfg
             .oauth_api_host
             .as_deref()
-            .or(self.cfg.custom_oauth_api_host.as_deref())
             .unwrap_or(crate::api::MOTLY_AUTH_API_HOST)
-            .trim_start_matches("https://")
+            .trim_start_matches("https://");
+        match self.lang() {
+            Language::En => format!("Signed in through {host}"),
+            Language::Ru => format!("Вход через {host}"),
+        }
     }
 
-    /// Picks the gateway for the next sign-in; `None` is the default one.
+    /// The next sign-in goes straight to SoundCloud.
+    pub fn choose_direct_sign_in(&mut self) {
+        self.cancel_browser_oauth_login();
+        self.cfg.direct_sign_in = true;
+        self.save_config();
+    }
+
+    /// The next sign-in goes through a gateway; `None` is the default one.
     pub fn choose_gateway(&mut self, host: Option<&str>) {
         self.cancel_browser_oauth_login();
+        self.cfg.direct_sign_in = false;
         self.cfg.custom_oauth_api_host = host.map(str::to_string);
         self.save_config();
     }
@@ -934,7 +1047,25 @@ impl RustCloudApp {
         let old_session_id = self.cfg.oauth_session_id.take();
         let old_api_host = self.cfg.oauth_api_host.take();
         self.save_config();
+        let old_access = self.client.web.clear();
+        self.clear_account_state();
 
+        let client = self.client.clone();
+        self.rt.spawn(async move {
+            if let Some(access) = old_access {
+                crate::api::web_session::revoke(&client.http_client(), &access).await;
+            }
+            if let Some(sid) = old_session_id {
+                client.logout_remote_session(sid, old_api_host).await;
+            }
+            client.set_oauth_session_id(None).await;
+            client.set_oauth_api_host(None).await;
+            client.set_user_id(None).await;
+        });
+        self.push_info(tr(self.lang(), "Signed out", "Вы вышли из аккаунта"));
+    }
+
+    fn clear_account_state(&mut self) {
         self.user = None;
         self.likes.clear();
         self.liked_track_ids.clear();
@@ -944,17 +1075,26 @@ impl RustCloudApp {
         self.clear_recommendations_state();
         self.playlists.clear();
         self.close_playlist_detail();
+    }
 
-        let client = self.client.clone();
-        self.rt.spawn(async move {
-            if let Some(sid) = old_session_id {
-                client.logout_remote_session(sid, old_api_host).await;
-            }
-            client.set_oauth_session_id(None).await;
-            client.set_oauth_api_host(None).await;
-            client.set_user_id(None).await;
-        });
-        self.push_info(tr(self.lang(), "Signed out", "Вы вышли из аккаунта"));
+    /// Shows a freshly signed-in account and loads its library.
+    fn enter_account(&mut self, user: User) {
+        let msg = match self.lang() {
+            Language::En => format!("Signed in as {}", user.username),
+            Language::Ru => format!("Вы вошли как {}", user.username),
+        };
+        self.user = Some(user);
+        self.liked_track_ids.clear();
+        self.clear_feed_state();
+        self.clear_recommendations_state();
+        self.push_info(msg);
+        self.load_likes(false);
+        self.load_playlists();
+        if self.nav_tab == NavTab::Following {
+            self.load_following_feed(false);
+        } else if self.nav_tab == NavTab::ForYou {
+            self.load_recommendations();
+        }
     }
 
     pub fn trigger_search(&mut self, append: bool) {
@@ -1347,12 +1487,12 @@ impl RustCloudApp {
     }
 
     /// Loads native SoundCloud Home shelves and cloud play history strictly on demand
-    /// via the durable OAuth 2.1 gateway session.
+    /// with the signed-in session.
     pub fn load_recommendations(&mut self) {
         if self.rec_loading {
             return;
         }
-        if self.user.is_none() && !self.has_oauth_session() {
+        if self.user.is_none() && !self.has_saved_session() {
             self.clear_recommendations_state();
             return;
         }
@@ -2442,29 +2582,54 @@ impl RustCloudApp {
                         };
                         self.push_error(msg);
                     }
-                    let uid = user.id;
-                    let name = user.username.clone();
+                    self.client.web.clear();
                     self.rt.block_on(async {
                         self.client.set_oauth_session_id(Some(session_id)).await;
                         self.client.set_oauth_api_host(Some(api_host)).await;
-                        self.client.set_user_id(Some(uid)).await;
+                        self.client.set_user_id(Some(user.id)).await;
                     });
-                    self.user = Some(user);
-                    self.liked_track_ids.clear();
-                    self.clear_feed_state();
-                    self.clear_recommendations_state();
-                    let sign_msg = match self.lang() {
-                        Language::En => format!("Signed in as {name} (OAuth 2.1)"),
-                        Language::Ru => format!("Вы вошли как {name} (OAuth 2.1)"),
-                    };
-                    self.push_info(sign_msg);
-                    self.load_likes(false);
-                    self.load_playlists();
-                    if self.nav_tab == NavTab::Following {
-                        self.load_following_feed(false);
-                    } else if self.nav_tab == NavTab::ForYou {
-                        self.load_recommendations();
+                    self.enter_account(user);
+                }
+                AppEvent::WebSessionReady {
+                    user,
+                    save_error,
+                    flow_gen,
+                } => {
+                    if flow_gen != self.oauth_flow_gen || !self.client.is_direct() {
+                        continue;
                     }
+                    self.cancel_browser_oauth_login();
+                    self.auth_verifying = false;
+                    if self.cfg.oauth_session_id.take().is_some() {
+                        self.cfg.oauth_api_host = None;
+                        self.rt.block_on(async {
+                            self.client.set_oauth_session_id(None).await;
+                            self.client.set_oauth_api_host(None).await;
+                            self.client.set_user_id(Some(user.id)).await;
+                        });
+                    }
+                    self.save_config();
+                    self.enter_account(user);
+                    if let Some(err) = save_error {
+                        let msg = match self.lang() {
+                            Language::En => format!("You will have to sign in again next time: {err}"),
+                            Language::Ru => format!("В следующий раз придётся войти заново: {err}"),
+                        };
+                        self.push_error(msg);
+                    }
+                }
+                AppEvent::WebSessionEnded => {
+                    self.auth_verifying = false;
+                    self.clear_account_state();
+                    let client = self.client.clone();
+                    self.rt.spawn(async move {
+                        client.set_user_id(None).await;
+                    });
+                    self.push_error(tr(
+                        self.lang(),
+                        "SoundCloud ended this session. Sign in again",
+                        "SoundCloud завершил эту сессию. Войдите заново",
+                    ));
                 }
                 AppEvent::AuthFailed {
                     error,
@@ -2474,7 +2639,10 @@ impl RustCloudApp {
                     if !from_saved_session {
                         self.cancel_browser_oauth_login();
                     }
-                    if from_saved_session && error.contains("401") {
+                    if from_saved_session && !self.has_saved_session() {
+                        // `WebSessionEnded` has already told the listener.
+                    } else if from_saved_session && !self.client.is_direct() && error.contains("401")
+                    {
                         self.cfg.oauth_session_id = None;
                         self.cfg.oauth_api_host = None;
                         self.save_config();
@@ -4566,5 +4734,10 @@ impl NativeApp for RustCloudApp {
     fn on_exit(&mut self) {
         self.save_config();
         self.audio.stop();
+        self.cancel_browser_oauth_login();
+        if let Some(login) = self.browser_login.take() {
+            let _ = login.join();
+        }
+        self.rt.block_on(self.client.web.settle());
     }
 }

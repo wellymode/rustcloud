@@ -353,6 +353,14 @@ pub enum AppEvent {
         user: User,
         flow_gen: u64,
     },
+    /// Signed in without a gateway; the session itself is already stored in the client.
+    WebSessionReady {
+        user: User,
+        save_error: Option<String>,
+        flow_gen: u64,
+    },
+    /// SoundCloud no longer accepts the saved web session.
+    WebSessionEnded,
     SearchResults {
         tracks: Vec<Track>,
         has_more: bool,

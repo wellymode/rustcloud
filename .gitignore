@@ -2,6 +2,8 @@
 /dist
 /installer/target
 config.json
+web_session.dat
+login-profile/
 playlists.json
 history.json
 crash.log

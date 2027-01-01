@@ -1,7 +1,7 @@
-use reqwest::Client;
+use reqwest::{Client, Method};
 
 use crate::api::catalog::normalize_nfc;
-use crate::api::{SoundCloudClient, SC_BASE_URL};
+use crate::api::{SoundCloudClient, SC_API_V2, SC_BASE_URL};
 use crate::models::User;
 
 fn detect_go_plus_product(prod_id: &str, prod_name: &str) -> (bool, Option<String>) {
@@ -249,9 +249,27 @@ pub(crate) fn map_me_value(val: &serde_json::Value) -> Result<User, String> {
 }
 
 impl SoundCloudClient {
-    /// Verifies the stored OAuth 2.1 gateway `session_id` against `/me`
-    /// and returns the authenticated user profile.
+    /// Loads the signed-in listener's profile from `/me`, which also proves the saved session
+    /// (web or gateway) still works.
     pub async fn verify_session_and_fetch_me(&self) -> Result<User, String> {
+        if self.is_direct() {
+            let me: serde_json::Value = match self
+                .api_request_json(Method::GET, &format!("{SC_API_V2}/me"))
+                .await
+            {
+                Ok(me) => me,
+                Err(e) => {
+                    // Rejected with nothing to renew it with: asking again cannot help.
+                    if e.starts_with("HTTP 401") && self.is_direct() && !self.web.can_renew() {
+                        self.web.end();
+                    }
+                    return Err(e);
+                }
+            };
+            let user = map_me_value(&me)?;
+            self.set_user_id(Some(user.id)).await;
+            return Ok(user);
+        }
         let Some(sid) = self.current_oauth_session_id().await else {
             return Err("Missing OAuth session".to_string());
         };

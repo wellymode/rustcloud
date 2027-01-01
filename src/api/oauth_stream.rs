@@ -168,9 +168,14 @@ impl SoundCloudClient {
     }
 
     /// Tells SoundCloud about a play whose audio did not come through the gateway
-    /// (disk cache or a public stream). No audio is downloaded.
+    /// (disk cache, a public stream, or no gateway at all). No audio is downloaded.
     pub async fn report_play(&self, track_id: u64) {
-        if track_id > 0 {
+        if track_id == 0 {
+            return;
+        }
+        if self.is_direct() {
+            let _ = self.direct_report_play(track_id).await;
+        } else {
             let _ = self.request_gateway_stream(track_id, false).await;
         }
     }
@@ -256,8 +261,13 @@ mod tests {
         (host, hits)
     }
 
+    fn new_client() -> SoundCloudClient {
+        let no_session = std::env::temp_dir().join("rustcloud_no_such_session.dat");
+        SoundCloudClient::new(Some("cid".to_string()), no_session).unwrap()
+    }
+
     async fn signed_in_client(host: String) -> SoundCloudClient {
-        let client = SoundCloudClient::new(Some("cid".to_string())).unwrap();
+        let client = new_client();
         *client.oauth_session_id.write().await = Some("sid_1234567890".to_string());
         *client.oauth_api_host.write().await = Some(host);
         client
@@ -312,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_out_client_never_contacts_a_gateway() {
-        let client = SoundCloudClient::new(Some("cid".to_string())).unwrap();
+        let client = new_client();
         assert_eq!(
             client.resolve_gateway_stream(1, true, false).await,
             GatewayStream::Unreachable

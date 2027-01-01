@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub oauth_session_id: Option<String>,
     pub oauth_api_host: Option<String>,
     pub custom_oauth_api_host: Option<String>,
+    /// Sign in straight to SoundCloud; off means through the gateway in `custom_oauth_api_host`.
+    #[serde(default = "default_true")]
+    pub direct_sign_in: bool,
     pub client_id: Option<String>,
     pub volume: f32,
     pub prefer_hq: bool,
@@ -90,6 +93,7 @@ impl Default for AppConfig {
             oauth_session_id: None,
             oauth_api_host: None,
             custom_oauth_api_host: None,
+            direct_sign_in: true,
             client_id: None,
             volume: DEFAULT_VOLUME,
             prefer_hq: true,
@@ -315,6 +319,7 @@ mod tests {
         let loaded = AppConfig::load_from(&path);
         let _ = fs::remove_dir_all(&dir);
 
+        assert!(loaded.direct_sign_in);
         assert_eq!(loaded.language, Language::Ru);
         assert_eq!(loaded.theme_mode, ThemeMode::CoverArt);
         assert_eq!(loaded.audio_cache_limit_mb, 50);
