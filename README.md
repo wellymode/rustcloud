@@ -2,7 +2,7 @@
 
 **Ultra-lightweight native Windows SoundCloud player written in pure Rust** — zero Electron, zero WebView2, `0.0%` idle CPU, background-only translucency, Russian & English localization, synced lyrics, 10-band equalizer, and native SoundCloud Home shelves.
 
-[Download Latest Release (v1.2.0)](https://github.com/wellymode/rustcloud/releases/latest) · [Beta (v1.2.1-beta)](https://github.com/wellymode/rustcloud/releases/tag/v1.2.1-beta) · [Signing in](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#русское-описание)
+[Download Latest Release (v1.2.1-beta)](https://github.com/wellymode/rustcloud/releases/latest) · [Stable (v1.2.0)](https://github.com/wellymode/rustcloud/releases/tag/v1.2.0) · [Signing in](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#русское-описание)
 
 ---
 
@@ -23,7 +23,7 @@
 
 Download from [**GitHub Releases**](https://github.com/wellymode/rustcloud/releases/latest):
 
-1. **Installer (recommended):** Run `RustCloud-Setup-1.2.0.exe`.
+1. **Installer (recommended):** Run `RustCloud-Setup-1.2.1-beta.exe`.
    - Installs per-user into `%LOCALAPPDATA%\Programs\RustCloud` (no admin rights / UAC prompt required).
    - Creates Start Menu / Desktop shortcuts and registers a clean uninstaller in Windows **Apps & Features**.
 2. **Portable:** Download standalone `rustcloud.exe`.
@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 
 Скачайте нужный вариант со страницы [**Releases**](https://github.com/wellymode/rustcloud/releases/latest):
 
-1. **Установщик (рекомендуется):** запустите `RustCloud-Setup-1.2.0.exe`.
+1. **Установщик (рекомендуется):** запустите `RustCloud-Setup-1.2.1-beta.exe`.
    - Устанавливается в `%LOCALAPPDATA%\Programs\RustCloud` **без прав администратора (UAC)**.
    - Создаёт ярлыки в меню «Пуск» / на Рабочем столе и регистрирует чистое удаление в *Параметры Windows → Установленные приложения*.
 2. **Портативная версия:** скачайте `rustcloud.exe` и запустите напрямую.
