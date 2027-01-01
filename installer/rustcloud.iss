@@ -2,7 +2,7 @@
 ; For a zero-dependency native Windows installer, run `installer\build-installer.ps1`.
 
 #define MyAppName "RustCloud"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1-beta"
 #define MyAppPublisher "wellymode"
 #define MyAppURL "https://github.com/wellymode/rustcloud"
 #define MyAppExeName "rustcloud.exe"

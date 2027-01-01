@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "rustcloud"
-version = "1.2.0"
+version = "1.2.1-beta"
 dependencies = [
  "cpal",
  "crossbeam-channel",
