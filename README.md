@@ -2,7 +2,7 @@
 
 **Ultra-lightweight native Windows SoundCloud player written in pure Rust** — zero Electron, zero WebView2, `0.0%` idle CPU, background-only translucency, Russian & English localization, synced lyrics, 10-band equalizer, and native SoundCloud Home shelves.
 
-[Download Latest Release (v1.2.0)](https://github.com/wellymode/rustcloud/releases/latest) · [Signing in](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#русское-описание)
+[Download Latest Release (v1.2.0)](https://github.com/wellymode/rustcloud/releases/latest) · [Beta (v1.2.1-beta)](https://github.com/wellymode/rustcloud/releases/tag/v1.2.1-beta) · [Signing in](docs/OAUTH_TOKEN_GUIDE.md) · [Русское описание](#русское-описание)
 
 ---
 
@@ -15,6 +15,7 @@
 - **Synced Lyrics** — On-demand [LRCLIB](https://lrclib.net) synced `.lrc` lyrics with SoundCloud title normalization, click-to-seek, and manual query editing.
 - **Audio & 10-Band Equalizer** — Disk-cached streaming (`rodio` + `cpal`) supporting MP3, Ogg Opus, AAC HQ, and AES-128-CBC HLS streams, instant seek, 10-band parametric EQ with auto-headroom anti-clipping, output device switching, playback speed, and Windows SMTC media keys.
 - **Browser Sign-In (OAuth 2.1)** — Click **Sign in** and allow access on soundcloud.com; there are no cookies or tokens to copy. Sign-in goes through a third-party gateway (`motlysuana.org` by default) that holds the SoundCloud token; RustCloud keeps only a session ID, sealed with Windows DPAPI. See [Signing in](docs/OAUTH_TOKEN_GUIDE.md).
+- **Direct Sign-In (v1.2.1-beta)** — Sign in without a gateway: a separate browser window opens for soundcloud.com and closes by itself. The session stays on your computer, sealed with Windows DPAPI, and is renewed right before a request that needs it. This is unofficial and still being tested. See [Direct sign-in](docs/OAUTH_TOKEN_GUIDE.md#direct-sign-in-beta).
 - **Cloud Library & Playlists** — No local history or playlist files: likes, follows, playlists, and the following feed come from your SoundCloud account. What is available depends on the gateway: `motlysuana.org` has the feed, mixes, and history but read-only playlists; `api.scdinternal.site` can create, edit, and save playlists but has no mixes or history, and its feed leaves out reposts.
 - **On-Demand Update Checker** — Check GitHub Releases from **Settings → Updates** with zero background polling.
 
@@ -51,7 +52,7 @@ cargo check --all-targets
 # Build optimized release binary (~7.5 MB)
 cargo build --release
 
-# Build standalone native Windows installer (outputs dist/RustCloud-Setup-1.2.0.exe)
+# Build standalone native Windows installer (outputs dist/RustCloud-Setup-1.2.1-beta.exe)
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
@@ -70,6 +71,7 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 - **Синхронизированные тексты песен (Lyrics)** — подтягивает таймкоды с [LRCLIB](https://lrclib.net), умеет перематывать трек по клику на строчку и позволяет вручную поправить запрос поиска текста.
 - **Звук и 10-полосный эквалайзер** — потоковое воспроизведение с дисковым кешем (MP3, Ogg Opus, AAC HQ, HLS), быстрая перемотка, 10-полосный EQ с защитой от клиппинга, выбор аудиовыхода, скорость воспроизведения и поддержка медиа-клавиш Windows (SMTC).
 - **Вход через браузер (OAuth 2.1)** — нажмите **«Войти»** и разрешите доступ на soundcloud.com; копировать куки и токены не нужно. Вход идёт через сторонний шлюз (по умолчанию `motlysuana.org`), который хранит токен SoundCloud; RustCloud хранит только идентификатор сессии, зашифрованный через Windows DPAPI. Подробнее — [Вход в аккаунт](docs/OAUTH_TOKEN_GUIDE.md#вход-в-аккаунт).
+- **Вход напрямую (v1.2.1-beta)** — вход без шлюза: для soundcloud.com открывается отдельное окно браузера и само закрывается. Сессия хранится на вашем компьютере, зашифрована через Windows DPAPI и продлевается прямо перед запросом, которому она нужна. Способ неофициальный и пока проверяется. Подробнее — [Вход напрямую](docs/OAUTH_TOKEN_GUIDE.md#вход-напрямую-бета).
 - **Облачная библиотека и плейлисты** — без локальных файлов истории и плейлистов: лайки, подписки, плейлисты и лента берутся из вашего аккаунта SoundCloud. Набор функций зависит от шлюза: у `motlysuana.org` есть лента, миксы и история, но плейлисты только для чтения; `api.scdinternal.site` умеет создавать, менять и сохранять плейлисты, но без миксов и истории, а лента там без репостов.
 - **Проверка обновлений** — кнопка **Check for updates** в *Settings → Updates* проверяет свежие релизы на GitHub строго по нажатию.
 
@@ -102,7 +104,7 @@ cargo check --all-targets
 # Релизный бинарник (target\release\rustcloud.exe)
 cargo build --release
 
-# Сборка установщика (dist\RustCloud-Setup-1.2.0.exe)
+# Сборка установщика (dist\RustCloud-Setup-1.2.1-beta.exe)
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
